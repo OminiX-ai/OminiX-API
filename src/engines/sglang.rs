@@ -300,6 +300,27 @@ impl SglangRouter {
         Ok(())
     }
 
+    pub async fn complete_chat(
+        &self,
+        request: &ChatCompletionRequest,
+    ) -> Result<ChatCompletionResponse, SglangError> {
+        self.validate_chat_request(request)?;
+        let backend_ready = self.probe_backend_identity().await;
+        if !backend_ready {
+            return Err(SglangError::UpstreamStatus {
+                status: 503,
+                message: "configured worker identity is not ready".to_string(),
+            });
+        }
+        let request_id = format!("ominix-{}", Uuid::new_v4().simple());
+        let mut abort_guard = AbortGuard::new(self, request_id.clone());
+        let upstream = self.send_generate(request, &request_id).await?;
+        let body = read_bounded_response(upstream, MAX_NON_STREAM_BODY_BYTES).await?;
+        let accumulator = parse_worker_sse(&body, &request_id)?;
+        abort_guard.disarm();
+        Ok(accumulator.into_chat_response(request.model.clone(), request_id))
+    }
+
     fn validate_chat_request(&self, request: &ChatCompletionRequest) -> Result<(), SglangError> {
         if request.max_tokens == Some(0) {
             return Err(SglangError::UnsupportedRequest(
