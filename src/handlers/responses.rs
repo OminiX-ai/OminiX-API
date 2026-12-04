@@ -64,7 +64,18 @@ impl ResponsesUpstream {
         let token = std::env::var("OMINIX_RESPONSES_UPSTREAM_TOKEN")
             .ok()
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("OMINIX_RESPONSES_UPSTREAM_TOKEN_FILE")
+                    .ok()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        let timeout_secs = std::env::var("OMINIX_UPSTREAM_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(1_800);
         let models = std::env::var("OMINIX_RESPONSES_UPSTREAM_MODELS")
             .ok()
             .map(|raw| {
@@ -77,7 +88,7 @@ impl ResponsesUpstream {
             .map(Arc::new);
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(600))
+            .timeout(Duration::from_secs(timeout_secs))
             .no_proxy()
             .build()
             .ok()?;
@@ -156,6 +167,91 @@ impl ResponsesUpstream {
         Ok(resp)
     }
 
+    fn api_root(&self) -> String {
+        if let Some(root) = self.base_url.strip_suffix("/v1/responses") {
+            root.to_string()
+        } else if let Some(root) = self.base_url.strip_suffix("/v1") {
+            root.to_string()
+        } else {
+            self.base_url.clone()
+        }
+    }
+
+    pub async fn oasp_state(&self) -> Option<Value> {
+        let url = format!("{}/v1/oasp/state", self.api_root());
+        let mut req = self.client.get(url).timeout(Duration::from_secs(2));
+        if let Some(tok) = &self.token {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<Value>().await.ok()
+    }
+
+    pub async fn get_models(&self) -> Option<Value> {
+        let url = format!("{}/v1/models", self.api_root());
+        let mut req = self.client.get(url).timeout(Duration::from_secs(5));
+        if let Some(tok) = &self.token {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        resp.json::<Value>().await.ok()
+    }
+
+    pub async fn post_chat_completions(
+        &self,
+        raw_body: Vec<u8>,
+        accept: Option<&str>,
+    ) -> Result<reqwest::Response, (u16, String)> {
+        let url = format!("{}/v1/chat/completions", self.api_root());
+        let mut req = self
+            .client
+            .post(url)
+            .header(CONTENT_TYPE, "application/json")
+            .body(raw_body);
+        if let Some(acc) = accept {
+            req = req.header(ACCEPT, acc);
+        }
+        if let Some(tok) = &self.token {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        req.send()
+            .await
+            .map_err(|e| (502, format!("upstream /v1/chat/completions failed: {e}")))
+    }
+
+    pub async fn cancel_task(&self, id: &str) -> bool {
+        let url = format!("{}/{}/cancel", self.responses_url(), id);
+        let mut req = self.client.post(url).timeout(Duration::from_secs(3));
+        if let Some(tok) = &self.token {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        req.send().await.is_ok_and(|r| r.status().is_success())
+    }
+
+    pub async fn reprioritize_task(&self, id: &str, priority: u8, class: Option<&str>) -> bool {
+        let url = format!("{}/v1/oasp/reprioritize", self.api_root());
+        let mut body = json!({"id": id, "priority": priority});
+        if let Some(c) = class {
+            body["class"] = json!(c);
+        }
+        let mut req = self
+            .client
+            .post(url)
+            .header(CONTENT_TYPE, "application/json")
+            .timeout(Duration::from_secs(3))
+            .json(&body);
+        if let Some(tok) = &self.token {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        req.send().await.is_ok_and(|r| r.status().is_success())
+    }
+
     pub async fn delete_id(&self, id: &str) -> Result<(u16, Value), (u16, String)> {
         let url = format!("{}/{}", self.responses_url(), id);
         let mut req = self.client.delete(url);
@@ -220,8 +316,8 @@ impl Drop for InflightGuard {
 }
 
 /// Core Responses execution used by HTTP `POST /v1/responses`, WebSocket `/v1/responses`,
-/// and ADR 0002 `/v1/ominix/ws`. Returns `(final_response_json, emitted_tool_calls)`.
-async fn execute_responses_local(
+/// and OASP `/v1/oasp/ws`. Returns `(final_response_json, emitted_tool_calls)`.
+pub(crate) async fn execute_responses_local(
     state: &AppState,
     body: &Value,
 ) -> Result<(Value, Vec<(String, String, String, String)>), (u16, String)> {
@@ -527,7 +623,10 @@ fn build_response_stream_events(
     events
 }
 
-fn should_use_upstream<'a>(state: &'a AppState, body: &Value) -> Option<&'a ResponsesUpstream> {
+pub(crate) fn should_use_upstream<'a>(
+    state: &'a AppState,
+    body: &Value,
+) -> Option<&'a ResponsesUpstream> {
     let up = state.responses_upstream.as_ref()?;
     let model = body.get("model").and_then(Value::as_str).unwrap_or("");
     if model.is_empty() || up.routes_model(model) {
@@ -1226,6 +1325,7 @@ mod tests {
             response_store: Arc::new(RwLock::new(ResponseStore::default())),
             responses_upstream: None,
             active_responses: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            oasp_runtime: Arc::new(crate::handlers::oasp::OaspRuntime::default()),
         }
     }
 

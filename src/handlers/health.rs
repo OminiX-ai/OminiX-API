@@ -59,6 +59,42 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
 
     let now = chrono::Utc::now().timestamp();
     let mut data = Vec::new();
+    let mut upstream_machine: Option<serde_json::Value> = None;
+
+    if let Some(upstream) = &state.responses_upstream {
+        if let Some(val) = upstream.get_models().await {
+            upstream_machine = val.get("machine").cloned();
+            let max_model_len = std::env::var("OMINIX_MAX_MODEL_LEN")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(262_144);
+            let max_output_tokens = std::env::var("OMINIX_MAX_OUTPUT_TOKENS")
+                .ok()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(131_072);
+            if let Some(items) = val.get("data").and_then(|v| v.as_array()) {
+                for item in items {
+                    let mut obj = item.clone();
+                    if let Some(map) = obj.as_object_mut() {
+                        map.entry("max_model_len")
+                            .or_insert_with(|| serde_json::json!(max_model_len));
+                        map.entry("context_length")
+                            .or_insert_with(|| serde_json::json!(max_model_len));
+                        map.entry("max_output_tokens")
+                            .or_insert_with(|| serde_json::json!(max_output_tokens));
+                        map.entry("endpoints").or_insert_with(|| {
+                            serde_json::json!([
+                                "/v1/chat/completions",
+                                "/v1/responses",
+                                "/v1/oasp/ws"
+                            ])
+                        });
+                    }
+                    data.push(obj);
+                }
+            }
+        }
+    }
 
     if let Some(router) = &state.sglang_router {
         if router.status().await.model_ready {
@@ -134,9 +170,31 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
         }));
     }
 
-    res.render(Json(serde_json::json!({
+    let mut payload = serde_json::json!({
         "object": "list",
         "data": data
+    });
+    if let Some(machine) = upstream_machine {
+        payload["machine"] = machine;
+    }
+    res.render(Json(payload));
+    Ok(())
+}
+
+/// GET /v1/oasp/state - Live OASP/1.0-draft engine telemetry snapshot
+#[handler]
+pub async fn oasp_state(depot: &mut Depot, res: &mut Response) -> Result<(), StatusError> {
+    let state = get_state(depot)?;
+    if let Some(upstream) = &state.responses_upstream {
+        if let Some(snap) = upstream.oasp_state().await {
+            res.render(Json(snap));
+            return Ok(());
+        }
+    }
+    res.render(Json(serde_json::json!({
+        "protocol": crate::handlers::oasp::OASP_PROTOCOL_VERSION,
+        "upstream": state.responses_upstream.as_ref().map(|u| u.base_url()),
+        "status": "ready"
     })));
     Ok(())
 }

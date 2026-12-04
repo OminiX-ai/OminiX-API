@@ -1,8 +1,68 @@
+use std::sync::OnceLock;
+
 use salvo::cors::*;
 use salvo::prelude::*;
 
 use crate::handlers;
 use crate::state::AppState;
+
+fn configured_api_key() -> Option<&'static str> {
+    static KEY: OnceLock<Option<String>> = OnceLock::new();
+    KEY.get_or_init(|| {
+        std::env::var("OMINIX_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                std::env::var("OMINIX_API_KEY_FILE")
+                    .ok()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+    })
+    .as_deref()
+}
+
+#[handler]
+async fn bearer_auth_hoop(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+    ctrl: &mut FlowCtrl,
+) {
+    let Some(expected) = configured_api_key() else {
+        ctrl.call_next(req, depot, res).await;
+        return;
+    };
+    let peer = req.remote_addr().to_string();
+    if peer.contains("127.0.0.1") || peer.contains("[::1]") || peer.starts_with("::1") {
+        ctrl.call_next(req, depot, res).await;
+        return;
+    }
+    let presented = req
+        .headers()
+        .get(salvo::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
+        .map(str::trim);
+    if presented == Some(expected) {
+        ctrl.call_next(req, depot, res).await;
+    } else {
+        res.status_code(salvo::http::StatusCode::UNAUTHORIZED);
+        res.headers_mut().insert(
+            salvo::http::header::WWW_AUTHENTICATE,
+            "Bearer".parse().unwrap(),
+        );
+        res.render(Json(serde_json::json!({
+            "error": {
+                "message": "missing or invalid API key",
+                "type": "authentication_error"
+            }
+        })));
+        ctrl.skip_rest();
+    }
+}
 
 pub fn build_router(state: AppState) -> Router {
     let cuda_routing_enabled = state.sglang_router.is_some();
@@ -28,6 +88,7 @@ pub fn build_router(state: AppState) -> Router {
         .push(Router::with_path("version").get(handlers::version::get_version))
         .push(
             Router::with_path("v1")
+                .hoop(bearer_auth_hoop)
                 // Version
                 .push(Router::with_path("version").get(handlers::version::get_version))
                 // Models — no handler on "models" itself, use empty-path child for exact match
@@ -61,6 +122,8 @@ pub fn build_router(state: AppState) -> Router {
                                 .delete(handlers::responses::responses_delete),
                         ),
                 )
+                .push(Router::with_path("oasp/ws").get(handlers::oasp::oasp_ws))
+                .push(Router::with_path("oasp/state").get(handlers::health::oasp_state))
                 .push(Router::with_path("ominix/ws").get(handlers::responses::ominix_inference_ws))
                 // .push(Router::with_path("chat/completions/ascend").post(handlers::chat::chat_completions_ascend))
                 // Audio — model-specific endpoints (preferred)
