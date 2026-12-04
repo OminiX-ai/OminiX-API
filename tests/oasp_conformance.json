@@ -1,0 +1,58 @@
+{
+  "protocol": "oasp/1.0-draft",
+  "milestone": "phase-1-core-interop",
+  "cases": [
+    {
+      "id": "hello-negotiation",
+      "description": "oasp/hello advertises protocol, engine_epoch_id, principal_id, and replay/idempotency limits",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "oasp/hello",
+        "params": {
+          "protocol": "oasp/1.0-draft",
+          "profiles": ["oasp.core.v1", "oasp.sched.v1", "oasp.group.v1"],
+          "telemetry": {"engine_state_interval_ms": 0}
+        }
+      },
+      "expect_fields": ["protocol", "engine_epoch_id", "principal_id", "limits.replay_capacity_events"]
+    },
+    {
+      "id": "ctx-fork-idempotency",
+      "description": "Retrying ctx.fork with the same (principal, idempotency_key) returns the original ctx_id with deduplicated=true",
+      "request": {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "ctx.fork",
+        "params": {
+          "idempotency_key": "k-ctx-1",
+          "model": "qwen3",
+          "items": [{"role": "user", "content": "Shared context root"}],
+          "warm": "eager"
+        }
+      },
+      "expect_retry": {"deduplicated": true}
+    },
+    {
+      "id": "principal-isolation-and-clamping",
+      "description": "Cross-principal ctx.inspect fails with -32003; low-privilege principal interactive submit clamps to max_priority",
+      "expect_error_code": -32003,
+      "expect_clamped_schedule": {"clamped": true}
+    },
+    {
+      "id": "task-submit-idempotency-and-bounded-replay",
+      "description": "Retrying task.submit with same idempotency_key deduplicates; expired after_seq cursor returns -32013 with earliest_seq/latest_seq",
+      "expect_expired_cursor_error": -32013
+    },
+    {
+      "id": "group-membership-boundary-and-seal",
+      "description": "Open `all` group does not satisfy before group.seal; late task.submit after seal returns -32014 group_closed",
+      "expect_late_submit_error": -32014
+    },
+    {
+      "id": "group-impossible-quorum",
+      "description": "Fixed quorum(2) group of 2 members transitions to failed (quorum_unreachable) upon first failure and cancels remaining sibling",
+      "expect_group_state": "failed"
+    }
+  ]
+}

@@ -235,7 +235,18 @@ async fn main() -> eyre::Result<()> {
         )),
         responses_upstream,
         active_responses: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        oasp_runtime: std::sync::Arc::new(handlers::oasp::OaspRuntime::default()),
     };
+
+    #[cfg(unix)]
+    if let Some(oasp_sock) = handlers::oasp::resolve_oasp_socket_path() {
+        if let Err(e) = handlers::oasp::spawn_oasp_uds_listener(oasp_sock.clone(), state.clone()) {
+            tracing::warn!(
+                "Failed to bind OASP/1.0 Unix Domain Socket {}: {e}",
+                oasp_sock.display()
+            );
+        }
+    }
 
     let router = router::build_router(state);
 
@@ -297,6 +308,7 @@ async fn main() -> eyre::Result<()> {
     tracing::info!("  POST   /v1/responses             (OpenAI Responses API: JSON + SSE)");
     tracing::info!("  DELETE /v1/responses/{{id}}        (Delete stored response anchor)");
     tracing::info!("  WS     /v1/responses             (OpenAI Responses WebSocket mode)");
+    tracing::info!("  WS     /v1/oasp/ws               (OASP/1.0 Open Agentic Session Protocol)");
     tracing::info!("  WS     /v1/ominix/ws             (ADR 0002 ominix-inference/v1 JSON-RPC 2.0)");
     tracing::info!("  --- TTS (model-specific) ---");
     tracing::info!("  POST /v1/audio/tts/qwen3       (Qwen3-TTS preset voices)");

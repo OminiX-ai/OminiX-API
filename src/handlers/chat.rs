@@ -1,6 +1,8 @@
 use std::time::Duration;
 
+use salvo::hyper::body::Bytes;
 use salvo::prelude::*;
+use tokio_stream::StreamExt;
 
 use crate::engines::ascend;
 use crate::inference::InferenceRequest;
@@ -20,10 +22,80 @@ pub async fn chat_completions(
 ) -> Result<(), StatusError> {
     let state = get_state(depot)?;
 
-    let request: ChatCompletionRequest = req
-        .parse_json_with_max_size(20 * 1024 * 1024)
+    let raw_payload = req
+        .payload_with_max_size(128 * 1024 * 1024)
         .await
         .map_err(|e| {
+            tracing::error!("Failed to read chat request payload: {}", e);
+            StatusError::bad_request()
+        })?;
+    let raw_bytes = raw_payload.to_vec();
+
+    // If an upstream OASP/DS4F cluster backend is configured (OMINIX_RESPONSES_UPSTREAM_URL)
+    // and no explicit SGLang route claims this model, proxy raw JSON + SSE stream losslessly
+    // so reasoning_content, tool_calls, max_tokens, and usage pass through byte-for-byte.
+    if let Some(upstream) = state.responses_upstream.as_ref() {
+        let model_name = serde_json::from_slice::<serde_json::Value>(&raw_bytes)
+            .ok()
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
+            .unwrap_or_default();
+        let claimed_by_sglang = state
+            .sglang_router
+            .as_ref()
+            .is_some_and(|r| r.routes_model(&model_name));
+        if !claimed_by_sglang && (model_name.is_empty() || upstream.routes_model(&model_name)) {
+            let accept_hdr = req
+                .headers()
+                .get(salvo::http::header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
+            match upstream
+                .post_chat_completions(raw_bytes, accept_hdr.as_deref())
+                .await
+            {
+                Ok(upstream_resp) => {
+                    let status = salvo::http::StatusCode::from_u16(upstream_resp.status().as_u16())
+                        .unwrap_or(salvo::http::StatusCode::OK);
+                    res.status_code(status);
+                    if let Some(ct) = upstream_resp.headers().get(reqwest::header::CONTENT_TYPE) {
+                        if let Ok(ct_str) = ct.to_str() {
+                            if let Ok(hv) = ct_str.parse() {
+                                res.headers_mut()
+                                    .insert(salvo::http::header::CONTENT_TYPE, hv);
+                            }
+                        }
+                    }
+                    res.headers_mut().insert(
+                        salvo::http::header::CACHE_CONTROL,
+                        "no-cache".parse().unwrap(),
+                    );
+                    let mut byte_stream = upstream_resp.bytes_stream();
+                    let body_stream = async_stream::stream! {
+                        while let Some(item) = byte_stream.next().await {
+                            match item {
+                                Ok(chunk) => yield Ok::<Bytes, std::io::Error>(chunk),
+                                Err(err) => {
+                                    tracing::warn!("upstream chat stream error: {err}");
+                                    yield Err(std::io::Error::other(err.to_string()));
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    res.stream(body_stream);
+                }
+                Err((code, msg)) => {
+                    let status = salvo::http::StatusCode::from_u16(code)
+                        .unwrap_or(salvo::http::StatusCode::BAD_GATEWAY);
+                    crate::error::render_error(res, status, &msg, "upstream_error");
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    let request: ChatCompletionRequest =
+        serde_json::from_slice(&raw_bytes).map_err(|e| {
             tracing::error!("Failed to parse request: {}", e);
             StatusError::bad_request()
         })?;

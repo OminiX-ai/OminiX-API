@@ -7,6 +7,7 @@ use crate::download;
 use crate::engines::ascend::AscendConfig;
 use crate::engines::sglang::SglangRouter;
 use crate::engines::tts_trait::TextToSpeech;
+use crate::handlers::oasp::OaspRuntime;
 use crate::handlers::responses::ResponsesUpstream;
 use crate::inference::InferenceRequest;
 use crate::server_config::ServerConfig;
@@ -51,4 +52,6 @@ pub struct AppState {
     pub responses_upstream: Option<Arc<ResponsesUpstream>>,
     /// Number of currently in-flight Responses requests (for `engine/state` telemetry).
     pub active_responses: Arc<AtomicUsize>,
+    /// Cluster-scoped OASP/1.0 runtime (Context trees, Tasks, Groups) shared across UDS & WS.
+    pub oasp_runtime: Arc<OaspRuntime>,
 }

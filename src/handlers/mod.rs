@@ -5,6 +5,7 @@ pub mod health;
 pub mod helpers;
 pub mod image;
 pub mod models;
+pub mod oasp;
 pub mod responses;
 pub mod training;
 pub mod version;
