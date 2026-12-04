@@ -13,7 +13,7 @@ OpenAI-compatible API server for OminiX-MLX models on Apple Silicon.
 ## Features
 
 - **OpenAI-compatible endpoints** - Drop-in replacement for OpenAI API
-- **LLM chat** - Chat completions with Qwen3, Mistral, GLM models
+- **LLM chat & stateful Responses API** - Chat completions, OpenAI Responses API (`POST /v1/responses`, `DELETE /v1/responses/{id}`, multiplexed `WS /v1/responses`), and ADR 0002 `ominix-inference/v1` JSON-RPC (`WS /v1/ominix/ws`) with optional DS4F cluster passthrough
 - **Speech-to-text** - Audio transcription with Paraformer ASR
 - **Text-to-speech** - Voice cloning with GPT-SoVITS (named voices, few-shot, pre-computed codes)
 - **Image generation** - Text-to-image with FLUX.2-klein and Z-Image-Turbo
@@ -103,6 +103,9 @@ ominix-api --app-manifest my-app.ominix.toml
 | `OMINIX_V0_SCHEDULER_TOKEN` | (none) | Internal bearer token used only for API-to-shim requests |
 | `OMINIX_V0_SCHEDULER_TIMEOUT_SECS` | `1800` | CUDA generation timeout, from 1 to 86400 seconds |
 | `OMINIX_V0_CHAT_TEMPLATE_KWARGS_JSON` | `{}` | Optional JSON object passed to the shim tokenizer's chat template |
+| `OMINIX_RESPONSES_UPSTREAM_URL` | (none) | Optional upstream Responses backend (e.g., an OminiX DS4F `dsv41-serve` cluster at `http://127.0.0.1:8000`) |
+| `OMINIX_RESPONSES_UPSTREAM_TOKEN` | (none) | Optional Bearer token sent to `OMINIX_RESPONSES_UPSTREAM_URL` |
+| `OMINIX_RESPONSES_UPSTREAM_MODELS` | (all models) | Optional comma-separated model allowlist routed to `OMINIX_RESPONSES_UPSTREAM_URL` (empty = all models) |
 
 ### CUDA LLM routing through OminiX-SGLang
 
@@ -170,6 +173,10 @@ deltas.
 | `/v1/models/unload` | POST | Unload model to free memory |
 | `/v1/models/quantize` | POST | Quantize FLUX transformer to 8-bit |
 | `/v1/chat/completions` | POST | Chat completions (LLM) |
+| `/v1/responses` | POST | Stateful OpenAI Responses API (JSON + SSE, `previous_response_id`, `generate: false` warm-up) |
+| `/v1/responses/{id}` | DELETE | Delete a stored `ResponseAnchor` |
+| `/v1/responses` | WebSocket | OpenAI Responses WebSocket Mode (multiplexed `stream_id` frames on one socket) |
+| `/v1/ominix/ws` | WebSocket | ADR 0002 `ominix-inference/v1` bidirectional JSON-RPC 2.0 (`engine/hello`, `response.create`, `session/hint`, `engine/state`) |
 | `/v1/audio/transcriptions` | POST | Speech-to-text (ASR) |
 | `/v1/audio/speech` | POST | Text-to-speech (TTS) |
 | `/v1/images/generations` | POST | Image generation (txt2img / img2img) |
@@ -683,6 +690,62 @@ curl http://localhost:8080/v1/chat/completions \
 
 ---
 
+## Stateful Responses API & Agent Session Protocol
+
+OminiX-API exposes the stateful OpenAI Responses surface alongside the ADR 0002 `ominix-inference/v1` bidirectional JSON-RPC 2.0 session protocol for multi-turn agent loops, tool continuations, and shared-prefix subagent fan-out:
+
+- **`POST /v1/responses`** — JSON or SSE (`stream: true`), supporting `previous_response_id` continuation & zero-copy forking, `generate: false` prefix warm-up, `store: false` / `x_ominix_cache.cache_retention: "none"` ephemeral calls, `function_call` / `function_call_output` delta turns, and `x_ominix_cache.semantic_boundaries` → `usage.semantic_checkpoint` reporting.
+- **`DELETE /v1/responses/{id}`** — evicts a stored response anchor (`404` on subsequent continuation).
+- **`GET /v1/responses` (WebSocket)** — OpenAI Responses WebSocket Mode accepting concurrent `{"type": "response.create", "stream_id": "..."}` frames over a single persistent socket (compatible with Octos `responses_ws`).
+- **`GET /v1/ominix/ws` (WebSocket JSON-RPC 2.0)** — `ominix-inference/v1` supporting `engine/hello` capability negotiation, periodic server-pushed `engine/state` telemetry (`engine/state.get` on demand), multiplexed `response.create` (streaming delta notifications + final result), and `session/hint` (`tool_wait`, `prefetch`, `pin`, `unpin`, `done`).
+
+### Prefix Warm-Up & Fork Example
+
+```bash
+# 1. Pre-warm a shared context without running decode (generate: false)
+RESP_ID=$(curl -s http://localhost:8080/v1/responses \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "deepseek-v41",
+    "instructions": "You are concise.",
+    "input": [{"role": "user", "content": "Large shared dossier context..."}],
+    "generate": false,
+    "x_ominix_cache": {
+      "semantic_boundaries": [
+        {"boundary_id": "b_dossier", "prefix_token_estimate": 1000}
+      ]
+    }
+  }' | jq -r .id)
+
+# 2. Fork a subagent or continue a tool turn with delta-only input
+curl -s http://localhost:8080/v1/responses \
+  -H "Content-Type: application/json" \
+  -d "{
+    \"model\": \"deepseek-v41\",
+    \"previous_response_id\": \"$RESP_ID\",
+    \"input\": [{\"role\": \"user\", \"content\": \"Summarize the key SLA.\"}]
+  }"
+
+# 3. Clean up the anchor when the session finishes
+curl -s -X DELETE "http://localhost:8080/v1/responses/$RESP_ID"
+```
+
+### Upstream DS4F Cluster Passthrough vs. Local Execution
+
+When `OMINIX_RESPONSES_UPSTREAM_URL` is configured (for example, pointing to an OminiX DS4F `dsv41-serve` cluster), matching models proxy directly to the cluster's native L1/L1.5/L2 prefix-cached `/v1/responses` engine while OminiX-API terminates WebSocket multiplexing (`/v1/responses`) and JSON-RPC 2.0 (`/v1/ominix/ws`):
+
+```bash
+OMINIX_RESPONSES_UPSTREAM_URL=http://127.0.0.1:8000 \
+OMINIX_RESPONSES_UPSTREAM_TOKEN="$(cat ~/.omlx/api-key)" \
+ominix-api
+```
+
+When `OMINIX_RESPONSES_UPSTREAM_URL` is unset (or a model is excluded by `OMINIX_RESPONSES_UPSTREAM_MODELS`), `/v1/responses` and `/v1/ominix/ws` execute locally against `OminiX-API`'s configured MLX or `SglangRouter` backend using the in-process bounded LRU `ResponseStore` (8,192 anchors with TTL pinning).
+
+> **Scope note:** This implementation targets the core agentic Responses surface (`input`, `instructions`, `previous_response_id`, `generate: false`, `store: false`, function calling, SSE/WS streaming, and `DELETE`). OpenAI hosted built-in tools (`web_search_preview`, `file_search`, `code_interpreter`) and background async polling are not implemented.
+
+---
+
 ## Audio Transcription (ASR)
 
 **`POST /v1/audio/transcriptions`**
@@ -1112,6 +1175,7 @@ src/
     health.rs          GET /health, /v1/models, /v1/models/status, /v1/models/report
     version.rs         GET /v1/version — capability registry and version info
     chat.rs            POST /v1/chat/completions
+    responses.rs       POST/DELETE/WS /v1/responses, WS /v1/ominix/ws (ADR 0002)
     audio.rs           POST /v1/audio/transcriptions, /v1/audio/speech
     image.rs           POST /v1/images/generations, /v1/models/quantize
     models.rs          POST /v1/models/load, /v1/models/unload
@@ -1128,6 +1192,7 @@ src/
 
   types/
     chat.rs            ChatCompletionRequest/Response, ChatMessage, ChatUsage
+    responses.rs       ResponseAnchor, ResponseStore, Responses normalization & checkpoints
     audio.rs           TranscriptionRequest/Response, SpeechRequest
     image.rs           ImageGenerationRequest/Response, ImageData
     training.rs        VoiceTrainRequest, TrainingStage, TrainingProgressEvent

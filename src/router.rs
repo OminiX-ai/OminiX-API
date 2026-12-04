@@ -47,8 +47,21 @@ pub fn build_router(state: AppState) -> Router {
                     .push(Router::with_path("remove").post(handlers::download::remove_model))
                     .push(Router::with_path("scan").post(handlers::download::scan_models))
                 )
-                // Chat
+                // Chat & Stateful Responses / ADR 0002 Session Protocol
                 .push(Router::with_path("chat/completions").post(handlers::chat::chat_completions))
+                .push(
+                    Router::with_path("responses")
+                        .push(
+                            Router::new()
+                                .post(handlers::responses::responses_create)
+                                .get(handlers::responses::responses_ws),
+                        )
+                        .push(
+                            Router::with_path("{id}")
+                                .delete(handlers::responses::responses_delete),
+                        ),
+                )
+                .push(Router::with_path("ominix/ws").get(handlers::responses::ominix_inference_ws))
                 // .push(Router::with_path("chat/completions/ascend").post(handlers::chat::chat_completions_ascend))
                 // Audio — model-specific endpoints (preferred)
                 .push(Router::with_path("audio")

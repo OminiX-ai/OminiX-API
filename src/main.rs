@@ -210,6 +210,14 @@ async fn main() -> eyre::Result<()> {
         .as_ref()
         .map(|cfg| engines::tts_backends::build_ascend_tts_backend(cfg.clone()));
 
+    let responses_upstream = handlers::responses::ResponsesUpstream::from_env().map(std::sync::Arc::new);
+    if let Some(ref up) = responses_upstream {
+        tracing::info!(
+            upstream = %up.base_url(),
+            "Configured OminiX Responses upstream passthrough (OMINIX_RESPONSES_UPSTREAM_URL)"
+        );
+    }
+
     let state = AppState {
         inference_tx,
         training_tx,
@@ -222,6 +230,11 @@ async fn main() -> eyre::Result<()> {
         sglang_router: sglang_router.map(std::sync::Arc::new),
         ascend_config,
         ascend_tts_backend,
+        response_store: std::sync::Arc::new(tokio::sync::RwLock::new(
+            types::ResponseStore::default(),
+        )),
+        responses_upstream,
+        active_responses: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
     };
 
     let router = router::build_router(state);
@@ -280,7 +293,11 @@ async fn main() -> eyre::Result<()> {
     tracing::info!("  POST /v1/models/remove");
     tracing::info!("  POST /v1/models/scan");
     tracing::info!("  --- LLM ---");
-    tracing::info!("  POST /v1/chat/completions");
+    tracing::info!("  POST   /v1/chat/completions");
+    tracing::info!("  POST   /v1/responses             (OpenAI Responses API: JSON + SSE)");
+    tracing::info!("  DELETE /v1/responses/{{id}}        (Delete stored response anchor)");
+    tracing::info!("  WS     /v1/responses             (OpenAI Responses WebSocket mode)");
+    tracing::info!("  WS     /v1/ominix/ws             (ADR 0002 ominix-inference/v1 JSON-RPC 2.0)");
     tracing::info!("  --- TTS (model-specific) ---");
     tracing::info!("  POST /v1/audio/tts/qwen3       (Qwen3-TTS preset voices)");
     tracing::info!("  POST /v1/audio/tts/clone        (Qwen3-TTS voice cloning)");

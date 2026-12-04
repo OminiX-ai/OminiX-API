@@ -1,15 +1,17 @@
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
 
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, RwLock};
 
 use crate::download;
 use crate::engines::ascend::AscendConfig;
 use crate::engines::sglang::SglangRouter;
 use crate::engines::tts_trait::TextToSpeech;
+use crate::handlers::responses::ResponsesUpstream;
 use crate::inference::InferenceRequest;
 use crate::server_config::ServerConfig;
 use crate::training;
-use crate::types::{DownloadProgressEvent, TrainingProgressEvent};
+use crate::types::{DownloadProgressEvent, ResponseStore, TrainingProgressEvent};
 
 /// Application state shared across HTTP handlers
 #[derive(Clone)]
@@ -41,4 +43,12 @@ pub struct AppState {
     ///
     /// See `ASCEND_API_BRIDGE_CONTRACT.md` §5 B3.3.
     pub ascend_tts_backend: Option<Arc<dyn TextToSpeech>>,
+    /// Cluster-scoped stateful Responses API anchor store (`POST /v1/responses`,
+    /// `DELETE /v1/responses/{id}`, WS `/v1/responses`, and `/v1/ominix/ws`).
+    pub response_store: Arc<RwLock<ResponseStore>>,
+    /// Optional upstream Responses backend (e.g. an OminiX DS4F cluster at
+    /// `OMINIX_RESPONSES_UPSTREAM_URL`).
+    pub responses_upstream: Option<Arc<ResponsesUpstream>>,
+    /// Number of currently in-flight Responses requests (for `engine/state` telemetry).
+    pub active_responses: Arc<AtomicUsize>,
 }
