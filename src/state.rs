@@ -5,6 +5,7 @@ use tokio::sync::{broadcast, mpsc, RwLock};
 
 use crate::download;
 use crate::engines::ascend::AscendConfig;
+use crate::engines::ascend_cluster::AscendClusterRouter;
 use crate::engines::sglang::SglangRouter;
 use crate::engines::tts_trait::TextToSpeech;
 use crate::handlers::oasp::OaspRuntime;
@@ -36,6 +37,10 @@ pub struct AppState {
     /// Optional exact model-id router for the authenticated OminiX-SGLang
     /// worker-v0 boundary. Unmapped models continue to use `inference_tx`.
     pub sglang_router: Option<Arc<SglangRouter>>,
+    /// Optional Huawei Ascend 8x910B / 2x8x910B `vLLM-Ascend` cluster router
+    /// with sticky prefix-cache affinity, live Prometheus/NPU telemetry, mode
+    /// switching, and native `OASP/1.0-draft` streaming execution.
+    pub ascend_cluster: Option<Arc<AscendClusterRouter>>,
     /// Optional Ascend NPU backend configuration
     pub ascend_config: Option<Arc<AscendConfig>>,
     /// Shared TTS backend for Ascend endpoints (selected at startup via

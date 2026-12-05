@@ -15,23 +15,34 @@ license = "MIT OR Apache-2.0"
 
 [features]
 default = ["mlx"]
-mlx = []   # Apple Silicon MLX backend (macOS only)
+mlx = [
+    "dep:qwen3-tts-core",
+    "dep:mlx-rs",
+    "dep:mlx-sys",
+    "dep:mlx-rs-core",
+    "dep:qwen3-mlx",
+    "dep:glm47-flash-mlx",
+    "dep:funasr-mlx",
+    "dep:funasr-qwen4b-mlx",
+    "dep:gpt-sovits-mlx",
+    "dep:qwen3-tts-mlx",
+    "dep:flux-klein-mlx",
+    "dep:zimage-mlx",
+    "dep:qwen-image-mlx",
+    "dep:moxin-vlm-mlx",
+    "dep:qwen3-vl-mlx",
+    "dep:qwen3-asr-mlx",
+    "dep:minicpm-sala-mlx",
+]   # Apple Silicon MLX backend (macOS only)
+ascend-vllm = []  # Huawei Ascend 8x910B / 2x8x910B vLLM-Ascend cluster + OASP/1.0 gateway (Linux/cross-platform)
 ggml = []  # GGML/Ascend backend (Linux/Ascend, requires llama-sys + ggml-sys)
 # Enable the native Ascend TTS FFI path (requires libqwen_tts_api.so).
-# Off by default so Mac dev hosts build. B3 will consume this to wire
-# AscendFfiTts behind an enum selector.
-ascend-tts-ffi = ["qwen-tts-ascend-sys/ascend-available"]
+# Off by default so Mac dev hosts and ascend-vllm builds don't need libclang/.so.
+ascend-tts-ffi = ["dep:qwen-tts-ascend-sys", "qwen-tts-ascend-sys/ascend-available"]
 
 [dependencies]
-# Backend-agnostic TTS core
-qwen3-tts-core = { path = "../OminiX-MLX/qwen3-tts-core" }
-
-# Native Ascend TTS FFI (wire-up lives here in B2; handler integration in B3).
-qwen-tts-ascend-sys = { path = "qwen-tts-ascend-sys" }
-
-# GGML/Ascend backend (enabled via feature flag)
-# qwen3-tts-ggml = { path = "../OminiX-MLX/qwen3-tts-ggml", optional = true }
-# llama-sys = { path = "../OminiX-MLX/llama-sys", optional = true }
+# Native Ascend TTS FFI (optional: enabled via `ascend-tts-ffi`)
+qwen-tts-ascend-sys = { path = "qwen-tts-ascend-sys", optional = true }
 
 # HTTP Server
 salvo = { version = "0.81.0", default-features = false, features = [
@@ -40,26 +51,6 @@ salvo = { version = "0.81.0", default-features = false, features = [
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 async-stream = "0.3"
-
-# MLX inference
-mlx-rs = { path = "../OminiX-MLX/mlx-rs", features = ["metal", "accelerate"] }
-mlx-sys = { path = "../OminiX-MLX/mlx-rs/mlx-sys" }
-mlx-rs-core = { path = "../OminiX-MLX/mlx-rs-core", features = ["convert"] }
-
-# Model-specific crates
-qwen3-mlx = { path = "../OminiX-MLX/qwen3-mlx" }
-glm47-flash-mlx = { path = "../OminiX-MLX/glm-4.7-flash-mlx" }
-funasr-mlx = { path = "../OminiX-MLX/funasr-mlx" }
-funasr-qwen4b-mlx = { path = "../OminiX-MLX/funasr-qwen4b-mlx" }
-gpt-sovits-mlx = { path = "../OminiX-MLX/gpt-sovits-mlx" }
-qwen3-tts-mlx = { path = "../OminiX-MLX/qwen3-tts-mlx" }
-flux-klein-mlx = { path = "../OminiX-MLX/flux-klein-mlx" }
-zimage-mlx = { path = "../OminiX-MLX/zimage-mlx" }
-qwen-image-mlx = { path = "../OminiX-MLX/qwen-image-mlx" }
-moxin-vlm-mlx = { path = "../OminiX-MLX/moxin-vlm-mlx" }
-qwen3-vl-mlx = { path = "../OminiX-MLX/qwen3-vl-mlx" }
-qwen3-asr-mlx = { path = "../OminiX-MLX/qwen3-asr-mlx" }
-minicpm-sala-mlx = { path = "../OminiX-MLX/minicpm-sala-mlx" }
 
 # Tokenization
 tokenizers = "0.22"
@@ -90,8 +81,29 @@ hound = "3.5"
 # Image processing
 image = "0.25"
 
-# HTTP client (for model downloads)
-reqwest = { version = "0.12", features = ["blocking", "json", "stream"] }
+# HTTP client (for model downloads and Ascend/SGLang/OASP upstreams — pure-Rust TLS)
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "stream", "rustls-tls"] }
+
+# Apple Silicon MLX inference + model crates (macOS only; ignored on Linux Ascend hosts
+# so standalone Linux builds do not require a sibling `../OminiX-MLX` checkout).
+[target.'cfg(target_os = "macos")'.dependencies]
+qwen3-tts-core = { path = "../OminiX-MLX/qwen3-tts-core", optional = true }
+mlx-rs = { path = "../OminiX-MLX/mlx-rs", features = ["metal", "accelerate"], optional = true }
+mlx-sys = { path = "../OminiX-MLX/mlx-rs/mlx-sys", optional = true }
+mlx-rs-core = { path = "../OminiX-MLX/mlx-rs-core", features = ["convert"], optional = true }
+qwen3-mlx = { path = "../OminiX-MLX/qwen3-mlx", optional = true }
+glm47-flash-mlx = { path = "../OminiX-MLX/glm-4.7-flash-mlx", optional = true }
+funasr-mlx = { path = "../OminiX-MLX/funasr-mlx", optional = true }
+funasr-qwen4b-mlx = { path = "../OminiX-MLX/funasr-qwen4b-mlx", optional = true }
+gpt-sovits-mlx = { path = "../OminiX-MLX/gpt-sovits-mlx", optional = true }
+qwen3-tts-mlx = { path = "../OminiX-MLX/qwen3-tts-mlx", optional = true }
+flux-klein-mlx = { path = "../OminiX-MLX/flux-klein-mlx", optional = true }
+zimage-mlx = { path = "../OminiX-MLX/zimage-mlx", optional = true }
+qwen-image-mlx = { path = "../OminiX-MLX/qwen-image-mlx", optional = true }
+moxin-vlm-mlx = { path = "../OminiX-MLX/moxin-vlm-mlx", optional = true }
+qwen3-vl-mlx = { path = "../OminiX-MLX/qwen3-vl-mlx", optional = true }
+qwen3-asr-mlx = { path = "../OminiX-MLX/qwen3-asr-mlx", optional = true }
+minicpm-sala-mlx = { path = "../OminiX-MLX/minicpm-sala-mlx", optional = true }
 
 [[bin]]
 name = "ominix-api"

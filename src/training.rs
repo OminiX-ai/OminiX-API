@@ -3,24 +3,33 @@
 //! Runs on a dedicated thread (MLX models are not Send/Sync).
 //! Pipeline: audio slicing → denoising → ASR → feature extraction → VITS training → voice registration
 
-use std::path::{Path, PathBuf};
+#[cfg(feature = "mlx")]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use eyre::{Context, Result};
+#[cfg(feature = "mlx")]
+use eyre::Context;
+use eyre::Result;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+#[cfg(feature = "mlx")]
 use gpt_sovits_mlx::{
     AudioSlicer, SlicerConfig, Denoiser, DenoiseConfig,
     preprocess_text, Language,
 };
+#[cfg(feature = "mlx")]
 use gpt_sovits_mlx::training::{
     VITSTrainer, VITSTrainingConfig, VITSDataset,
 };
+#[cfg(feature = "mlx")]
 use gpt_sovits_mlx::models::hubert::load_hubert_model;
+#[cfg(feature = "mlx")]
 use gpt_sovits_mlx::audio::{
     load_wav, save_wav, resample,
 };
+#[cfg(feature = "mlx")]
 use mlx_rs::module::Module;
 
 use crate::types::*;
@@ -46,18 +55,25 @@ pub fn cancel_training_task(cancel_state: &CancelFlag, task_id: &str) -> Result<
 // Constants
 // ============================================================================
 
+#[cfg(feature = "mlx")]
 /// Base path for GPT-SoVITS models
 const MODELS_BASE: &str = "~/.OminiX/models/gpt-sovits-mlx";
+#[cfg(feature = "mlx")]
 /// VITS pretrained weights (v2)
 const VITS_PRETRAINED: &str = "vits_pretrained_v2.safetensors";
+#[cfg(feature = "mlx")]
 /// HuBERT model for SSL feature extraction
 const HUBERT_WEIGHTS: &str = "hubert.safetensors";
+#[cfg(feature = "mlx")]
 /// Default voices config path
 const VOICES_CONFIG_PATH: &str = "~/.OminiX/models/voices.json";
+#[cfg(feature = "mlx")]
 /// Training data sample rate
 const TRAINING_SAMPLE_RATE: u32 = 32000;
+#[cfg(feature = "mlx")]
 /// HuBERT input sample rate
 const HUBERT_SAMPLE_RATE: u32 = 16000;
+#[cfg(feature = "mlx")]
 /// STFT hop length (must match VITS config)
 const HOP_LENGTH: i32 = 640;
 
@@ -90,6 +106,29 @@ pub enum TrainingRequest {
 // ============================================================================
 
 /// Training thread entry point — processes jobs sequentially
+#[cfg(not(feature = "mlx"))]
+pub fn training_thread(
+    mut rx: mpsc::Receiver<TrainingRequest>,
+    _progress_tx: broadcast::Sender<TrainingProgressEvent>,
+    _inference_tx: mpsc::Sender<crate::inference::InferenceRequest>,
+    _cancel_state: CancelFlag,
+) {
+    tracing::info!("Training thread started (MLX disabled; voice training unavailable)");
+    while let Some(request) = rx.blocking_recv() {
+        match request {
+            TrainingRequest::StartTraining { response_tx, .. } => {
+                let _ = response_tx.send(Err(eyre::eyre!(
+                    "Voice training requires the `mlx` feature (Apple Silicon only)"
+                )));
+            }
+            TrainingRequest::GetStatus { response_tx, .. } => {
+                let _ = response_tx.send(None);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "mlx")]
 pub fn training_thread(
     mut rx: mpsc::Receiver<TrainingRequest>,
     progress_tx: broadcast::Sender<TrainingProgressEvent>,
@@ -146,7 +185,7 @@ pub fn training_thread(
                 }
 
                 // Run the full pipeline
-                let result = run_training_pipeline(
+                let result = mlx_pipeline::run_training_pipeline(
                     &task_id,
                     &voice_name,
                     &audio_path,
@@ -167,7 +206,7 @@ pub fn training_thread(
 
                 match result {
                     Ok(()) => {
-                        send_progress(
+                        mlx_pipeline::send_progress(
                             &progress_tx, &task_id, TrainingStage::Complete,
                             1.0, 1.0, "Voice cloning complete", true, None, None,
                         );
@@ -182,7 +221,7 @@ pub fn training_thread(
                         let is_cancelled = cancel_flag.load(Ordering::Relaxed);
                         if is_cancelled {
                             tracing::info!("Training cancelled by user: {}", task_id);
-                            send_progress(
+                            mlx_pipeline::send_progress(
                                 &progress_tx, &task_id, TrainingStage::Failed,
                                 0.0, 0.0, "Training cancelled by user",
                                 true, Some("Cancelled by user".to_string()), None,
@@ -194,7 +233,7 @@ pub fn training_thread(
                             }
                         } else {
                             tracing::error!("Training failed: {}", err_msg);
-                            send_progress(
+                            mlx_pipeline::send_progress(
                                 &progress_tx, &task_id, TrainingStage::Failed,
                                 0.0, 0.0, &format!("Training failed: {}", err_msg),
                                 true, Some(err_msg.clone()), None,
@@ -225,8 +264,12 @@ pub fn training_thread(
 // Training Pipeline
 // ============================================================================
 
+#[cfg(feature = "mlx")]
+mod mlx_pipeline {
+    use super::*;
+
 /// Check if cancellation was requested, returning Err if so.
-fn check_cancelled(flag: &AtomicBool) -> Result<()> {
+pub(super) fn check_cancelled(flag: &AtomicBool) -> Result<()> {
     if flag.load(Ordering::Relaxed) {
         Err(eyre::eyre!("Cancelled by user"))
     } else {
@@ -234,7 +277,7 @@ fn check_cancelled(flag: &AtomicBool) -> Result<()> {
     }
 }
 
-fn run_training_pipeline(
+pub(super) fn run_training_pipeline(
     task_id: &str,
     voice_name: &str,
     audio_path: &Path,
@@ -658,7 +701,7 @@ fn expand_tilde(path: &str) -> String {
 }
 
 /// Send a training progress event
-fn send_progress(
+pub(super) fn send_progress(
     tx: &broadcast::Sender<TrainingProgressEvent>,
     task_id: &str,
     stage: TrainingStage,
@@ -733,4 +776,5 @@ fn write_npy<T>(path: &Path, data: &[T], shape: &[usize], descr: &str, elem_size
 
     std::fs::write(path, &buf).context("Failed to write NPY file")?;
     Ok(())
+}
 }

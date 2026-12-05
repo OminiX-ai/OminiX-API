@@ -17,26 +17,40 @@ pub async fn health(res: &mut Response) {
 
 /// GET /readyz - Readiness check for configured external inference routes.
 ///
-/// Process liveness remains `/health`. When no OminiX-SGLang route is
-/// configured, local-only operation is immediately ready.
+/// Process liveness remains `/health`. When neither Ascend vLLM cluster nor
+/// OminiX-SGLang route is configured, local-only operation is immediately ready.
 #[handler]
 pub async fn readiness(depot: &mut Depot, res: &mut Response) -> Result<(), StatusError> {
     let state = get_state(depot)?;
-    let Some(router) = &state.sglang_router else {
-        res.render(Json(serde_json::json!({
-            "status": "ready",
-            "sglang_cuda": {"configured": false}
-        })));
-        return Ok(());
+    let mut ready = true;
+    let ascend_status = match &state.ascend_cluster {
+        Some(cluster) => {
+            let (ok, summary) = cluster.readiness_summary().await;
+            if !ok {
+                ready = false;
+            }
+            summary
+        }
+        None => serde_json::json!({"configured": false}),
+    };
+    let sglang_status = match &state.sglang_router {
+        Some(router) => {
+            let st = router.status().await;
+            if !st.model_ready {
+                ready = false;
+            }
+            serde_json::to_value(st).unwrap_or_default()
+        }
+        None => serde_json::json!({"configured": false}),
     };
 
-    let status = router.status().await;
-    if !status.model_ready {
+    if !ready {
         res.status_code(salvo::http::StatusCode::SERVICE_UNAVAILABLE);
     }
     res.render(Json(serde_json::json!({
-        "status": if status.model_ready { "ready" } else { "not_ready" },
-        "sglang_cuda": status
+        "status": if ready { "ready" } else { "not_ready" },
+        "ascend_vllm": ascend_status,
+        "sglang_cuda": sglang_status
     })));
     Ok(())
 }
@@ -60,6 +74,12 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
     let now = chrono::Utc::now().timestamp();
     let mut data = Vec::new();
     let mut upstream_machine: Option<serde_json::Value> = None;
+
+    if let Some(cluster) = &state.ascend_cluster {
+        let (ascend_models, machine) = cluster.models_and_machine().await;
+        data.extend(ascend_models);
+        upstream_machine = Some(machine);
+    }
 
     if let Some(upstream) = &state.responses_upstream {
         if let Some(val) = upstream.get_models().await {
@@ -185,6 +205,11 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
 #[handler]
 pub async fn oasp_state(depot: &mut Depot, res: &mut Response) -> Result<(), StatusError> {
     let state = get_state(depot)?;
+    if let Some(cluster) = &state.ascend_cluster {
+        let snap = cluster.build_oasp_engine_state(state).await;
+        res.render(Json(snap));
+        return Ok(());
+    }
     if let Some(upstream) = &state.responses_upstream {
         if let Some(snap) = upstream.oasp_state().await {
             res.render(Json(snap));
@@ -282,9 +307,15 @@ pub async fn model_status(depot: &mut Depot, res: &mut Response) -> Result<(), S
         }),
     };
 
+    let ascend_vllm = match &state.ascend_cluster {
+        Some(cluster) => cluster.readiness_summary().await.1,
+        None => serde_json::json!({"configured": false}),
+    };
+
     res.render(Json(serde_json::json!({
         "status": "success",
         "models": status,
+        "ascend_vllm": ascend_vllm,
         "sglang_cuda": sglang_cuda
     })));
     Ok(())

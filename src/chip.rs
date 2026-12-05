@@ -15,6 +15,175 @@
 
 use std::process::Command;
 
+use serde::Serialize;
+
+/// Live telemetry for a single Huawei Ascend NPU card parsed from `npu-smi info`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AscendNpuCard {
+    pub npu_id: u32,
+    pub chip_id: u32,
+    pub name: String,
+    pub health: String,
+    pub bus_id: String,
+    pub power_w: f32,
+    pub temp_c: u32,
+    pub aicore_pct: u32,
+    pub hbm_used_mb: u64,
+    pub hbm_total_mb: u64,
+}
+
+/// Detected Huawei Ascend NPU hardware snapshot (`npu-smi info`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AscendHardware {
+    pub driver_version: String,
+    pub chip_name: String,
+    pub card_count: usize,
+    pub healthy_cards: usize,
+    pub total_hbm_mb: u64,
+    pub used_hbm_mb: u64,
+    pub cards: Vec<AscendNpuCard>,
+}
+
+impl AscendHardware {
+    /// Probe local Ascend NPUs by running `npu-smi info`.
+    /// Returns `None` on non-Ascend hosts or when `npu-smi` is unavailable.
+    pub fn detect() -> Option<Self> {
+        let output = Command::new("npu-smi").arg("info").output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        Self::parse_npu_smi(&stdout)
+    }
+
+    /// Parse standard `npu-smi info` table output (Atlas 800T A2 / 910B1..B4 / 910C).
+    pub fn parse_npu_smi(output: &str) -> Option<Self> {
+        let mut driver_version = String::new();
+        let mut cards: Vec<AscendNpuCard> = Vec::new();
+        let mut pending: Option<(u32, String, String, f32, u32)> = None;
+
+        for raw_line in output.lines() {
+            let line = raw_line.trim();
+            if line.contains("Version:") {
+                if let Some((_, rest)) = line.split_once("Version:") {
+                    driver_version = rest
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_end_matches('|')
+                        .to_string();
+                }
+                continue;
+            }
+            if !line.starts_with('|') || !line.ends_with('|') {
+                continue;
+            }
+            if line.contains("Process id") || line.contains("No running processes") {
+                break;
+            }
+            let cols: Vec<&str> = line
+                .trim_matches('|')
+                .split('|')
+                .map(str::trim)
+                .collect();
+            if cols.len() != 3 {
+                continue;
+            }
+            // Skip header rows
+            if cols[0].starts_with("NPU") || cols[0].starts_with("Chip") {
+                continue;
+            }
+
+            if pending.is_none() {
+                // Row 1: "<npu_id> <name>" | "<health>" | "<power_w> <temp_c> <hugepages>"
+                let mut left = cols[0].split_whitespace();
+                let Some(npu_id) = left.next().and_then(|s| s.parse::<u32>().ok()) else {
+                    continue;
+                };
+                let Some(name) = left.next().map(str::to_string) else {
+                    continue;
+                };
+                let health = cols[1].split_whitespace().next().unwrap_or("Unknown").to_string();
+                let mut right = cols[2].split_whitespace();
+                let power_w = right.next().and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0);
+                let temp_c = right.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+                pending = Some((npu_id, name, health, power_w, temp_c));
+            } else if let Some((npu_id, name, health, power_w, temp_c)) = pending.take() {
+                // Row 2: "<chip_id>" | "<bus_id>" | "<aicore> <mem_used>/<mem_total> <hbm_used>/<hbm_total>"
+                let chip_id = cols[0]
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let bus_id = cols[1].split_whitespace().next().unwrap_or("").to_string();
+                let tokens: Vec<&str> = cols[2].split_whitespace().collect();
+                let aicore_pct = tokens
+                    .first()
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                // Extract the last "<used> / <total>" pair (HBM-Usage(MB)).
+                let slash_indices: Vec<usize> = tokens
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, t)| (*t == "/").then_some(i))
+                    .collect();
+                let (hbm_used_mb, hbm_total_mb) = if let Some(&idx) = slash_indices.last() {
+                    let used = idx
+                        .checked_sub(1)
+                        .and_then(|i| tokens.get(i))
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    let total = tokens
+                        .get(idx + 1)
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    (used, total)
+                } else {
+                    (0, 0)
+                };
+                cards.push(AscendNpuCard {
+                    npu_id,
+                    chip_id,
+                    name,
+                    health,
+                    bus_id,
+                    power_w,
+                    temp_c,
+                    aicore_pct,
+                    hbm_used_mb,
+                    hbm_total_mb,
+                });
+            }
+        }
+
+        if cards.is_empty() {
+            return None;
+        }
+        let chip_name = cards[0].name.clone();
+        let card_count = cards.len();
+        let healthy_cards = cards.iter().filter(|c| c.health.eq_ignore_ascii_case("OK")).count();
+        let total_hbm_mb = cards.iter().map(|c| c.hbm_total_mb).sum();
+        let used_hbm_mb = cards.iter().map(|c| c.hbm_used_mb).sum();
+        Some(Self {
+            driver_version,
+            chip_name,
+            card_count,
+            healthy_cards,
+            total_hbm_mb,
+            used_hbm_mb,
+            cards,
+        })
+    }
+
+    pub fn hbm_usage_ratio(&self) -> f64 {
+        if self.total_hbm_mb == 0 {
+            0.0
+        } else {
+            self.used_hbm_mb as f64 / self.total_hbm_mb as f64
+        }
+    }
+}
+
 /// Apple silicon generation, as reported by `machdep.cpu.brand_string`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppleChip {
@@ -127,5 +296,36 @@ mod tests {
         assert!(AppleChip::Newer(6).ane_useful_for_asr());
         // An unrecognised host stays conservative.
         assert!(!AppleChip::Unknown.ane_useful_for_asr());
+    }
+
+    #[test]
+    fn parses_ascend_8x910b1_npu_smi_output() {
+        let sample = r#"
++------------------------------------------------------------------------------------------------+
+| npu-smi 25.3.rc1.2               Version: 25.3.rc1.2                                           |
++---------------------------+---------------+----------------------------------------------------+
+| NPU   Name                | Health        | Power(W)    Temp(C)           Hugepages-Usage(page)|
+| Chip                      | Bus-Id        | AICore(%)   Memory-Usage(MB)  HBM-Usage(MB)        |
++===========================+===============+====================================================+
+| 0     910B1               | OK            | 90.4        30                0    / 0             |
+| 0                         | 0000:C1:00.0  | 12          0    / 0          3202 / 65536         |
++===========================+===============+====================================================+
+| 1     910B1               | OK            | 91.9        32                0    / 0             |
+| 0                         | 0000:01:00.0  | 5           0    / 0          4096 / 65536         |
++===========================+===============+====================================================+
+| NPU     Chip              | Process id    | Process name             | Process memory(MB)      |
++===========================+===============+====================================================+
+| No running processes found in NPU 0                                                            |
+"#;
+        let hw = AscendHardware::parse_npu_smi(sample).expect("parses npu-smi");
+        assert_eq!(hw.driver_version, "25.3.rc1.2");
+        assert_eq!(hw.chip_name, "910B1");
+        assert_eq!(hw.card_count, 2);
+        assert_eq!(hw.healthy_cards, 2);
+        assert_eq!(hw.total_hbm_mb, 131072);
+        assert_eq!(hw.used_hbm_mb, 7298);
+        assert_eq!(hw.cards[0].bus_id, "0000:C1:00.0");
+        assert_eq!(hw.cards[0].aicore_pct, 12);
+        assert_eq!(hw.cards[1].hbm_used_mb, 4096);
     }
 }
