@@ -812,9 +812,17 @@ pub async fn handle_oasp_frame(
             if let Some(cluster) = state.cluster.as_ref() {
                 for adv in cluster.model_advertisements().await {
                     seen_models.insert(adv.model_id.clone());
+                    let wire_modality = match adv.modality.to_ascii_lowercase().as_str() {
+                        "llm" => "llm",
+                        "vlm" => "vlm",
+                        "asr" | "audio_asr" | "qwen3_asr" | "stt" => "asr",
+                        "tts" | "audio_tts" | "qwen3_tts" => "tts",
+                        "embed" | "embedding" | "embeddings" => "embed",
+                        _ => "llm",
+                    };
                     models.push(json!({
                         "id": adv.model_id,
-                        "modality": adv.modality,
+                        "modality": wire_modality,
                         "state": adv.state,
                         "replicas": adv.replicas,
                         "max_replicas": adv.max_replicas,
