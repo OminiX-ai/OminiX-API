@@ -253,7 +253,7 @@ pub struct ClusterModelAdvertisement {
     pub pinned: bool,
     pub est_wired_gb: f64,
     pub tp_size: usize,
-    pub endpoints: Vec<&'static str>,
+    pub endpoints: Vec<String>,
     pub max_model_len: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub local_in_process: bool,
@@ -267,6 +267,17 @@ pub struct ClusterModelAdvertisement {
 enum ReplicaState {
     Ready,
     Evicting,
+}
+
+#[derive(Clone, Debug, Default)]
+struct KvDirectorySnapshot {
+    epoch: u64,
+    count: usize,
+    ram_entries: usize,
+    disk_entries: usize,
+    max_tokens: usize,
+    /// `kv_hash -> warm_score` (`tokens * 2 + tier_bonus`, where L1.5 RAM > L2 NVMe).
+    entry_scores: HashMap<String, u64>,
 }
 
 struct ReplicaRecord {
@@ -286,6 +297,7 @@ struct ReplicaRecord {
     started_at_ms: u64,
     last_used_ms: Arc<AtomicU64>,
     prefix_hits: u64,
+    kv_dir: Option<KvDirectorySnapshot>,
 }
 
 struct NodeRuntimeState {
@@ -356,6 +368,9 @@ struct SchedulerState {
     scale_trackers: HashMap<String, ScaleOutTracker>,
     /// Active OASP `ctx.pin` leases: `ctx_id -> (replica_id, pinned_until_ms)`.
     pinned_ctxs: HashMap<String, (String, u64)>,
+    /// Observed warm prefix ownership verified against `/v1/oasp/kv/directory` epochs:
+    /// `(model_id, prefix_hash) -> (replica_id, kv_epoch, updated_ms)`.
+    prefix_owners: HashMap<(String, u64), (String, u64, u64)>,
     metrics: ClusterMetrics,
     /// Optional synthetic override for primary distributed active slots (useful for tests/telemetry).
     primary_active_override: Option<usize>,
@@ -379,7 +394,7 @@ impl SchedulerState {
 
         let mut replicas = HashMap::new();
         let now = now_ms();
-        for model in &config.models {
+        for model in config.models.iter().filter(|m| m.enabled) {
             for su in &model.static_upstreams {
                 let port = reqwest::Url::parse(&su.base_url)
                     .ok()
@@ -404,6 +419,7 @@ impl SchedulerState {
                         started_at_ms: now,
                         last_used_ms: Arc::new(AtomicU64::new(now)),
                         prefix_hits: 0,
+                        kv_dir: None,
                     },
                 );
             }
@@ -416,6 +432,7 @@ impl SchedulerState {
             pending_loads: HashMap::new(),
             scale_trackers: HashMap::new(),
             pinned_ctxs: HashMap::new(),
+            prefix_owners: HashMap::new(),
             metrics: ClusterMetrics::default(),
             primary_active_override: None,
         }
@@ -566,6 +583,178 @@ impl ClusterScheduler {
             .is_some()
     }
 
+    /// True if `model_name` must be rejected on chat/responses routes:
+    /// - matches a model explicitly configured with `"enabled": false`, OR
+    /// - `strict_models` is `true` and a non-empty `model_name` does not match any enabled model.
+    pub async fn is_model_rejected(&self, model_name: &str) -> bool {
+        let st = self.inner.read().await;
+        if model_name.is_empty() {
+            return match st.config.default_model.as_deref() {
+                Some(def) => !st.config.is_model_allowed(def),
+                None => false,
+            };
+        }
+        !st.config.is_model_allowed(model_name)
+    }
+
+    /// True if a local in-process model (e.g., `qwen3-asr`, `qwen3-tts-customvoice`, `qwen3-tts-base`)
+    /// is permitted by `cluster.json` (`enabled: true` when declared, or `!strict_models` when undeclared).
+    pub async fn is_local_model_allowed(&self, model_name: &str) -> bool {
+        self.inner.read().await.config.is_model_allowed(model_name)
+    }
+
+    /// Hot-reload cluster config from `OMINIX_CLUSTER_CONFIG` on disk without restarting `ominix-api`.
+    pub async fn reload_from_env(&self) -> Result<Value, (u16, String)> {
+        let new_cfg = ClusterConfig::from_env()
+            .map_err(|e| (400, format!("invalid cluster config: {e}")))?
+            .ok_or_else(|| {
+                (
+                    400,
+                    "OMINIX_CLUSTER_CONFIG is not set; nothing to reload".to_string(),
+                )
+            })?;
+        self.reload_config(new_cfg).await
+    }
+
+    /// Apply a validated new [`ClusterConfig`] live: updates enabled/disabled models,
+    /// stops idle dynamic replicas for newly-disabled models, and updates static upstreams.
+    pub async fn reload_config(&self, new_cfg: ClusterConfig) -> Result<Value, (u16, String)> {
+        new_cfg.validate().map_err(|e| (400, e))?;
+        let now = now_ms();
+        let victims: Vec<VictimSpec> = {
+            let mut st = self.inner.write().await;
+
+            // Sync nodes (preserve live heartbeat state for existing nodes).
+            let mut new_nodes = HashMap::new();
+            for nc in &new_cfg.nodes {
+                if let Some(mut existing) = st.nodes.remove(&nc.node_id) {
+                    existing.config = nc.clone();
+                    new_nodes.insert(nc.node_id.clone(), existing);
+                } else {
+                    new_nodes.insert(
+                        nc.node_id.clone(),
+                        NodeRuntimeState {
+                            config: nc.clone(),
+                            last_status: None,
+                            last_heartbeat_ms: 0,
+                            reachable: false,
+                            reserved_wired_gb: 0.0,
+                        },
+                    );
+                }
+            }
+            st.nodes = new_nodes;
+
+            // Stop idle dynamic replicas whose model is now disabled or removed.
+            let mut specs = Vec::new();
+            let disable_rids: Vec<String> = st
+                .replicas
+                .values()
+                .filter(|r| {
+                    !r.is_static
+                        && r.state == ReplicaState::Ready
+                        && r.active_slots.load(Ordering::Acquire) == 0
+                        && new_cfg.find_model_policy(&r.model_id).is_none()
+                })
+                .map(|r| r.replica_id.clone())
+                .collect();
+            for rid in disable_rids {
+                if let Some(rep) = st.replicas.get_mut(&rid) {
+                    let node_id = rep.node_id.clone();
+                    let worker_id = rep.worker_id.clone();
+                    let port = rep.port;
+                    let est_wired_gb = rep.est_wired_gb;
+                    let model_id = rep.model_id.clone();
+                    rep.state = ReplicaState::Evicting;
+                    if let Some(node) = st.nodes.get(&node_id) {
+                        specs.push(VictimSpec {
+                            replica_id: rid,
+                            model_id,
+                            node_id,
+                            agent_url: node.config.agent_url.clone(),
+                            token: node.config.token.clone(),
+                            worker_id,
+                            port,
+                            est_wired_gb,
+                        });
+                    }
+                }
+            }
+
+            // Reconcile static upstreams for enabled models.
+            let mut desired_static = HashSet::new();
+            for model in new_cfg.models.iter().filter(|m| m.enabled) {
+                for su in &model.static_upstreams {
+                    desired_static.insert(su.replica_id.clone());
+                    let port = reqwest::Url::parse(&su.base_url)
+                        .ok()
+                        .and_then(|u| u.port_or_known_default())
+                        .unwrap_or(80);
+                    st.replicas.entry(su.replica_id.clone()).or_insert_with(|| ReplicaRecord {
+                        replica_id: su.replica_id.clone(),
+                        model_id: model.model_id.clone(),
+                        node_id: su.node_id.clone(),
+                        worker_id: None,
+                        base_url: su.base_url.trim_end_matches('/').to_string(),
+                        port,
+                        token: su.token.clone(),
+                        is_static: true,
+                        state: ReplicaState::Ready,
+                        est_wired_gb: model.est_wired_gb,
+                        max_slots: su.max_slots.unwrap_or(model.max_slots).max(1),
+                        active_slots: Arc::new(AtomicUsize::new(0)),
+                        remote_active_slots: 0,
+                        started_at_ms: now,
+                        last_used_ms: Arc::new(AtomicU64::new(now)),
+                        prefix_hits: 0,
+                        kv_dir: None,
+                    });
+                }
+            }
+            st.replicas
+                .retain(|rid, r| !r.is_static || desired_static.contains(rid));
+
+            st.config = new_cfg;
+            specs
+        };
+
+        let mut evicted = Vec::new();
+        for v in &victims {
+            if self.stop_victim_worker(v).await.is_ok() {
+                evicted.push(v.replica_id.clone());
+            }
+        }
+        self.refresh_node_telemetry().await;
+        let started = self.ensure_min_replicas().await;
+
+        let (enabled_models, disabled_models, strict_models) = {
+            let st = self.inner.read().await;
+            let en: Vec<String> = st
+                .config
+                .models
+                .iter()
+                .filter(|m| m.enabled)
+                .map(|m| m.model_id.clone())
+                .collect();
+            let dis: Vec<String> = st
+                .config
+                .models
+                .iter()
+                .filter(|m| !m.enabled)
+                .map(|m| m.model_id.clone())
+                .collect();
+            (en, dis, st.config.strict_models)
+        };
+        Ok(json!({
+            "ok": true,
+            "strict_models": strict_models,
+            "enabled_models": enabled_models,
+            "disabled_models": disabled_models,
+            "evicted_replicas": evicted,
+            "started_replicas": started,
+        }))
+    }
+
     /// Synchronous-friendly check if a model is configured (async read lock).
     pub async fn resolve_model_id(&self, model_name: &str) -> Option<String> {
         self.inner.read().await.resolve_remote_model_id(model_name)
@@ -643,12 +832,13 @@ impl ClusterScheduler {
             .collect()
     }
 
-    /// List all cluster models (both resident/loaded and cold/on-demand) for `GET /v1/models` and `oasp/hello`.
+    /// List all enabled cluster models (both resident/loaded and cold/on-demand) for `GET /v1/models` and `oasp/hello`.
     pub async fn model_advertisements(&self) -> Vec<ClusterModelAdvertisement> {
         let st = self.inner.read().await;
         st.config
             .models
             .iter()
+            .filter(|p| p.enabled)
             .map(|p| {
                 let ready = st.ready_replica_count(&p.model_id);
                 let loading = st.pending_loads.contains_key(&p.model_id);
@@ -744,6 +934,13 @@ impl ClusterScheduler {
                             "est_wired_gb": r.est_wired_gb,
                             "pinned_ctxs": pins,
                             "prefix_hits": r.prefix_hits,
+                            "kv_directory": r.kv_dir.as_ref().map(|d| json!({
+                                "epoch": d.epoch,
+                                "count": d.count,
+                                "ram_entries": d.ram_entries,
+                                "disk_entries": d.disk_entries,
+                                "max_tokens": d.max_tokens,
+                            })),
                             "age_secs": now.saturating_sub(r.started_at_ms) / 1000,
                             "idle_secs": if active > 0 { 0 } else { now.saturating_sub(last_used) / 1000 },
                         })
@@ -756,7 +953,9 @@ impl ClusterScheduler {
                     .get(&p.model_id)
                     .map(|pl| pl.waiters)
                     .unwrap_or(0);
-                let state = if ready_count > 0 || p.local_in_process {
+                let state = if !p.enabled {
+                    "disabled"
+                } else if ready_count > 0 || p.local_in_process {
                     "loaded"
                 } else if waiters > 0 {
                     "loading"
@@ -765,6 +964,7 @@ impl ClusterScheduler {
                 };
                 json!({
                     "model_id": p.model_id,
+                    "enabled": p.enabled,
                     "aliases": p.aliases,
                     "modality": p.modality,
                     "state": state,
@@ -784,6 +984,7 @@ impl ClusterScheduler {
 
         json!({
             "enabled": true,
+            "strict_models": st.config.strict_models,
             "ts_ms": now,
             "mode": st.config.mode.as_str(),
             "primary_distributed_active_slots": st.primary_distributed_active_slots(),
@@ -822,9 +1023,10 @@ impl ClusterScheduler {
         out
     }
 
-    /// Poll all configured `ominix-node` daemons for fresh `vm_stat` telemetry and live workers.
+    /// Poll all configured `ominix-node` daemons for fresh `vm_stat` telemetry and live workers,
+    /// plus ready replicas' `/v1/oasp/kv/directory` for KV-aware routing (ADR 0006 Phase 4).
     pub async fn refresh_node_telemetry(&self) {
-        let (node_targets, primary_static_targets) = {
+        let (node_targets, primary_static_targets, kv_dir_targets) = {
             let st = self.inner.read().await;
             let targets: Vec<(String, String, Option<String>)> = st
                 .nodes
@@ -849,7 +1051,13 @@ impl ClusterScheduler {
                 })
                 .map(|r| (r.replica_id.clone(), r.base_url.clone(), r.token.clone()))
                 .collect();
-            (targets, primaries)
+            let kv_targets: Vec<(String, String, Option<String>)> = st
+                .replicas
+                .values()
+                .filter(|r| r.state == ReplicaState::Ready)
+                .map(|r| (r.replica_id.clone(), r.base_url.clone(), r.token.clone()))
+                .collect();
+            (targets, primaries, kv_targets)
         };
 
         // Poll node agents in parallel.
@@ -891,8 +1099,80 @@ impl ClusterScheduler {
             }
         }
 
+        // Poll ready replicas' `/v1/oasp/kv/directory` in parallel (best-effort 300ms timeout).
+        let mut kv_handles = Vec::with_capacity(kv_dir_targets.len());
+        for (rid, base_url, token) in kv_dir_targets {
+            let client = self.upstream_client.clone();
+            kv_handles.push(tokio::spawn(async move {
+                let url = format!("{}/v1/oasp/kv/directory", base_url.trim_end_matches('/'));
+                let mut req = client.get(&url).timeout(Duration::from_millis(300));
+                if let Some(tok) = token {
+                    req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+                }
+                let Ok(resp) = req.send().await else {
+                    return None;
+                };
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let Ok(val) = resp.json::<Value>().await else {
+                    return None;
+                };
+                let epoch = val.get("epoch").and_then(Value::as_u64).unwrap_or(0);
+                let mut entry_scores = HashMap::new();
+                let mut ram_entries = 0usize;
+                let mut disk_entries = 0usize;
+                let mut max_tokens = 0usize;
+                if let Some(arr) = val.get("entries").and_then(Value::as_array) {
+                    for e in arr {
+                        let Some(h) = e.get("hash").and_then(Value::as_str) else {
+                            continue;
+                        };
+                        let toks = e.get("tokens").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let tier = e.get("tier").and_then(Value::as_str).unwrap_or("l2");
+                        let tier_bonus = if tier == "l15" {
+                            ram_entries += 1;
+                            1u64
+                        } else {
+                            disk_entries += 1;
+                            0u64
+                        };
+                        max_tokens = max_tokens.max(toks);
+                        entry_scores.insert(h.to_string(), (toks as u64).saturating_mul(2) + tier_bonus);
+                    }
+                }
+                let count = val
+                    .get("count")
+                    .and_then(Value::as_u64)
+                    .map(|c| c as usize)
+                    .unwrap_or(entry_scores.len());
+                Some((
+                    rid,
+                    KvDirectorySnapshot {
+                        epoch,
+                        count,
+                        ram_entries,
+                        disk_entries,
+                        max_tokens,
+                        entry_scores,
+                    },
+                ))
+            }));
+        }
+        let mut kv_updates = Vec::new();
+        for h in kv_handles {
+            if let Ok(Some(item)) = h.await {
+                kv_updates.push(item);
+            }
+        }
+
         let now = now_ms();
         let mut st = self.inner.write().await;
+        for (rid, snap) in kv_updates {
+            if let Some(rep) = st.replicas.get_mut(&rid) {
+                rep.kv_dir = Some(snap);
+            }
+        }
         for (node_id, res) in results {
             match res {
                 Ok(status) => {
@@ -1167,15 +1447,54 @@ impl ClusterScheduler {
         on_event: Option<&AdmissionEventCallback>,
     ) -> Option<ReplicaLease> {
         let mut st = self.inner.write().await;
+        let prefix_hash = opts
+            .prefix_key
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|k| crate::cluster::router::fnv1a_64(k.as_bytes()));
+        let known_owner = prefix_hash.and_then(|ph| {
+            st.prefix_owners
+                .get(&(canonical_model.to_string(), ph))
+                .cloned()
+        });
         let mut views: Vec<ReplicaRouteView> = st
             .replicas
             .values()
             .filter(|r| r.model_id == canonical_model && r.state == ReplicaState::Ready)
-            .map(|r| ReplicaRouteView {
-                replica_id: r.replica_id.clone(),
-                node_id: r.node_id.clone(),
-                active_slots: r.active_slots.load(Ordering::Acquire),
-                max_slots: r.max_slots,
+            .map(|r| {
+                let mut kv_warm_score = 0u64;
+                if let Some(ref key) = opts.prefix_key {
+                    if let Some(ref dir) = r.kv_dir {
+                        if let Some(&sc) = dir.entry_scores.get(key.as_str()) {
+                            kv_warm_score = kv_warm_score.max(sc.saturating_add(1_000_000));
+                        }
+                    }
+                }
+                if let Some((ref owner_rid, owner_epoch, _)) = known_owner {
+                    if owner_rid == &r.replica_id {
+                        match &r.kv_dir {
+                            Some(dir) if owner_epoch == 0 || dir.epoch == owner_epoch => {
+                                let base = 10_000u64
+                                    + (dir.ram_entries as u64).min(1000) * 2
+                                    + (dir.count as u64).min(1000);
+                                kv_warm_score = kv_warm_score.max(base);
+                            }
+                            None => {
+                                kv_warm_score = kv_warm_score.max(100);
+                            }
+                            _ => {
+                                // Replica restarted (kv_dir epoch changed); do not assume old KV survives.
+                            }
+                        }
+                    }
+                }
+                ReplicaRouteView {
+                    replica_id: r.replica_id.clone(),
+                    node_id: r.node_id.clone(),
+                    active_slots: r.active_slots.load(Ordering::Acquire),
+                    max_slots: r.max_slots,
+                    kv_warm_score,
+                }
             })
             .collect();
         views.sort_by(|a, b| a.replica_id.cmp(&b.replica_id));
@@ -1186,9 +1505,11 @@ impl ClusterScheduler {
             opts.preferred_replica_id.as_deref(),
         )?;
 
+        let now = now_ms();
         let rec = st.replicas.get_mut(&selected.replica_id)?;
+        let selected_epoch = rec.kv_dir.as_ref().map(|d| d.epoch).unwrap_or(0);
         rec.active_slots.fetch_add(1, Ordering::AcqRel);
-        rec.last_used_ms.store(now_ms(), Ordering::Release);
+        rec.last_used_ms.store(now, Ordering::Release);
         if selected.affinity_hit {
             rec.prefix_hits += 1;
         }
@@ -1203,6 +1524,15 @@ impl ClusterScheduler {
             last_used_ms: Arc::clone(&rec.last_used_ms),
             client: self.upstream_client.clone(),
         };
+        if let Some(ph) = prefix_hash {
+            if st.prefix_owners.len() >= 4096 {
+                st.prefix_owners.clear();
+            }
+            st.prefix_owners.insert(
+                (canonical_model.to_string(), ph),
+                (lease.replica_id.clone(), selected_epoch, now),
+            );
+        }
         st.metrics.total_requests_routed += 1;
         if selected.affinity_hit {
             st.metrics.total_prefix_affinity_hits += 1;
@@ -1425,6 +1755,7 @@ impl ClusterScheduler {
                         started_at_ms: now,
                         last_used_ms: Arc::new(AtomicU64::new(now)),
                         prefix_hits: 0,
+                        kv_dir: None,
                     },
                 );
                 st.metrics.total_loads += 1;
@@ -1970,7 +2301,7 @@ impl ClusterScheduler {
             st.config
                 .models
                 .iter()
-                .filter(|p| p.static_upstreams.is_empty() && !p.local_in_process)
+                .filter(|p| p.enabled && p.static_upstreams.is_empty() && !p.local_in_process)
                 .filter_map(|p| {
                     let cur = st.ready_replica_count(&p.model_id);
                     (cur < p.min_replicas).then(|| (p.model_id.clone(), p.min_replicas - cur))
@@ -2423,8 +2754,10 @@ mod tests {
     ) -> ModelPolicy {
         ModelPolicy {
             model_id: model_id.to_string(),
+            enabled: true,
             aliases: vec![],
             modality: "llm".to_string(),
+            endpoints: vec![],
             pinned: false,
             min_replicas: 0,
             max_replicas,
@@ -2545,8 +2878,10 @@ mod tests {
             models: vec![
                 ModelPolicy {
                     model_id: "DeepSeek-V4.1-Flash".into(),
+                    enabled: true,
                     aliases: vec![],
                     modality: "llm".into(),
+                    endpoints: vec![],
                     pinned: true,
                     min_replicas: 1,
                     max_replicas: 1,
@@ -3126,5 +3461,206 @@ mod tests {
             sched.metrics_snapshot().await.total_contention_deferrals,
             defer_count_mode_a
         );
+    }
+
+    #[tokio::test]
+    async fn kv_directory_polling_and_warm_prefix_routing_with_epoch_invalidation() {
+        #[derive(Clone)]
+        struct KvMockState {
+            epoch: Arc<AtomicU64>,
+            entries: Arc<std::sync::Mutex<Vec<Value>>>,
+        }
+
+        #[handler]
+        async fn kv_dir_handler(depot: &mut Depot, res: &mut Response) {
+            let st = depot.obtain::<KvMockState>().unwrap();
+            let list = st.entries.lock().unwrap().clone();
+            res.render(Json(json!({
+                "epoch": st.epoch.load(Ordering::Acquire),
+                "count": list.len(),
+                "entries": list,
+            })));
+        }
+
+        async fn spawn_kv_upstream(
+            epoch: Arc<AtomicU64>,
+            entries: Arc<std::sync::Mutex<Vec<Value>>>,
+        ) -> (String, tokio::task::JoinHandle<()>) {
+            let port = free_port();
+            let router = Router::new()
+                .hoop(affix_state::inject(KvMockState { epoch, entries }))
+                .push(Router::with_path("v1/oasp/kv/directory").get(kv_dir_handler));
+            let acceptor = TcpListener::new(format!("127.0.0.1:{port}")).bind().await;
+            let handle = tokio::spawn(async move {
+                Server::new(acceptor).serve(router).await;
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            (format!("http://127.0.0.1:{port}"), handle)
+        }
+
+        let ep_a = Arc::new(AtomicU64::new(100));
+        let ep_b = Arc::new(AtomicU64::new(200));
+        let ents_a = Arc::new(std::sync::Mutex::new(vec![json!({
+            "hash": "deadbeef01",
+            "tier": "l2",
+            "tokens": 1024,
+            "bytes": 65536
+        })]));
+        let ents_b = Arc::new(std::sync::Mutex::new(vec![json!({
+            "hash": "cafebabe99",
+            "tier": "l15",
+            "tokens": 8192,
+            "bytes": 524288
+        })]));
+
+        let (url_a, h_a) = spawn_kv_upstream(Arc::clone(&ep_a), Arc::clone(&ents_a)).await;
+        let (url_b, h_b) = spawn_kv_upstream(Arc::clone(&ep_b), Arc::clone(&ents_b)).await;
+
+        let cfg = ClusterConfig {
+            models: vec![ModelPolicy {
+                model_id: "DeepSeek-V4.1-Flash".into(),
+                enabled: true,
+                aliases: vec![],
+                modality: "llm".into(),
+                endpoints: vec![],
+                pinned: true,
+                min_replicas: 2,
+                max_replicas: 2,
+                idle_ttl_secs: 0,
+                min_resident_secs: 0,
+                est_wired_gb: 115.0,
+                tp_size: 2,
+                launch_cmd: vec![],
+                launch_env: HashMap::new(),
+                health_path: "/health".into(),
+                startup_timeout_secs: 10,
+                max_slots: 8,
+                scale_out_queue_depth: None,
+                scale_out_sustain_ms: None,
+                preferred_nodes: vec![],
+                static_upstreams: vec![
+                    StaticUpstream {
+                        replica_id: "pair-a".into(),
+                        node_id: "ms001".into(),
+                        base_url: url_a,
+                        token: None,
+                        max_slots: Some(8),
+                    },
+                    StaticUpstream {
+                        replica_id: "pair-b".into(),
+                        node_id: "ms003".into(),
+                        base_url: url_b,
+                        token: None,
+                        max_slots: Some(8),
+                    },
+                ],
+                is_primary_distributed: true,
+                local_in_process: false,
+                max_model_len: Some(1_048_576),
+                max_output_tokens: Some(131_072),
+            }],
+            ..ClusterConfig::default()
+        };
+
+        let sched = ClusterScheduler::new(cfg);
+        sched.refresh_node_telemetry().await;
+
+        // 1. Telemetry surfaces live kv_directory counts & epochs.
+        let state = sched.cluster_state_json().await;
+        let reps = state["models"][0]["replicas"].as_array().unwrap();
+        let rep_b = reps.iter().find(|r| r["replica_id"] == "pair-b").unwrap();
+        assert_eq!(rep_b["kv_directory"]["epoch"], 200);
+        assert_eq!(rep_b["kv_directory"]["ram_entries"], 1);
+        assert_eq!(rep_b["kv_directory"]["max_tokens"], 8192);
+
+        // 2. Direct hash match in /v1/oasp/kv/directory routes to pair-b (and pair-a for deadbeef01).
+        let lb = sched
+            .acquire_replica(
+                "DeepSeek-V4.1-Flash",
+                AcquireOptions {
+                    prefix_key: Some("cafebabe99".into()),
+                    ..AcquireOptions::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(lb.replica_id, "pair-b");
+        assert!(lb.prefix_affinity_hit);
+        drop(lb);
+
+        let la = sched
+            .acquire_replica(
+                "DeepSeek-V4.1-Flash",
+                AcquireOptions {
+                    prefix_key: Some("deadbeef01".into()),
+                    ..AcquireOptions::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(la.replica_id, "pair-a");
+        assert!(la.prefix_affinity_hit);
+        drop(la);
+
+        // 3. Observed prefix affinity sticks to a replica while its epoch is unchanged,
+        //    and clears if that replica restarts (epoch bumps) and its entry moves to the peer.
+        let l1 = sched
+            .acquire_replica(
+                "DeepSeek-V4.1-Flash",
+                AcquireOptions {
+                    prefix_key: Some("session-alpha-prefix".into()),
+                    preferred_replica_id: Some("pair-a".into()),
+                    ..AcquireOptions::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(l1.replica_id, "pair-a");
+        drop(l1);
+
+        // Without preferred_replica_id, prefix_owners keeps routing to pair-a while epoch == 100.
+        let l2 = sched
+            .acquire_replica(
+                "DeepSeek-V4.1-Flash",
+                AcquireOptions {
+                    prefix_key: Some("session-alpha-prefix".into()),
+                    ..AcquireOptions::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(l2.replica_id, "pair-a");
+        drop(l2);
+
+        // Simulate pair-a restart (epoch 100 -> 101) and pair-b holding the exact hash.
+        ep_a.store(101, Ordering::Release);
+        ents_b.lock().unwrap().push(json!({
+            "hash": "session-alpha-prefix",
+            "tier": "l15",
+            "tokens": 4096,
+            "bytes": 262144
+        }));
+        sched.refresh_node_telemetry().await;
+
+        let l3 = sched
+            .acquire_replica(
+                "DeepSeek-V4.1-Flash",
+                AcquireOptions {
+                    prefix_key: Some("session-alpha-prefix".into()),
+                    ..AcquireOptions::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(l3.replica_id, "pair-b");
+        drop(l3);
+
+        h_a.abort();
+        h_b.abort();
     }
 }

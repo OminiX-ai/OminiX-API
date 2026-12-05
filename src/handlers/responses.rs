@@ -662,6 +662,11 @@ async fn try_acquire_cluster_for_responses(
     {
         return None;
     }
+    if cluster.is_model_rejected(model).await {
+        return Some(Err(crate::cluster::ClusterError::UnknownModel(
+            model.to_string(),
+        )));
+    }
     if !cluster.routes_model(model).await {
         return None;
     }

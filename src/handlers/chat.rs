@@ -43,6 +43,15 @@ pub async fn chat_completions(
             .sglang_router
             .as_ref()
             .is_some_and(|r| r.routes_model(&model_name));
+        if !claimed_by_sglang && cluster.is_model_rejected(&model_name).await {
+            crate::error::render_error(
+                res,
+                salvo::http::StatusCode::NOT_FOUND,
+                &format!("model '{model_name}' is disabled or not enabled in cluster config"),
+                "model_not_found",
+            );
+            return Ok(());
+        }
         if !claimed_by_sglang && cluster.routes_model(&model_name).await {
             let prefix_key = parsed_val
                 .as_ref()

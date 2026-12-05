@@ -3627,8 +3627,10 @@ mod tests {
             }],
             models: vec![ModelPolicy {
                 model_id: "Qwen4-35B-A3B".into(),
+                enabled: true,
                 aliases: vec![],
                 modality: "llm".into(),
+                endpoints: vec![],
                 pinned: false,
                 min_replicas: 0,
                 max_replicas: 1,

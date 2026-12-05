@@ -95,6 +95,10 @@ pub struct ClusterConfig {
     /// Optional default model ID when an incoming request omits `model`.
     #[serde(default)]
     pub default_model: Option<String>,
+    /// When `true`, ONLY models explicitly enabled (`enabled: true`) in this config
+    /// file are exposed in `/v1/models` and permitted for inference across all routes.
+    #[serde(default)]
+    pub strict_models: bool,
     #[serde(default)]
     pub nodes: Vec<NodeConfig>,
     #[serde(default)]
@@ -117,6 +121,7 @@ impl Default for ClusterConfig {
             contention_defer_ms: DEFAULT_CONTENTION_DEFER_MS,
             contention_max_defer_ms: DEFAULT_CONTENTION_MAX_DEFER_MS,
             default_model: None,
+            strict_models: false,
             nodes: Vec::new(),
             models: Vec::new(),
         }
@@ -200,10 +205,17 @@ pub struct StaticUpstream {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelPolicy {
     pub model_id: String,
+    /// Toggle whether this model is enabled (`true` by default). Setting `"enabled": false`
+    /// hides it from `/v1/models` and rejects requests for it without deleting its config block.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
     #[serde(default)]
     pub aliases: Vec<String>,
     #[serde(default = "default_modality")]
     pub modality: String,
+    /// Optional explicit endpoint list advertised in `/v1/models` (defaults by modality if empty).
+    #[serde(default)]
+    pub endpoints: Vec<String>,
     /// Pinned models are never evicted by idle TTL or memory pressure.
     #[serde(default)]
     pub pinned: bool,
@@ -271,14 +283,30 @@ impl ModelPolicy {
             .unwrap_or(cluster.scale_out_sustain_ms)
     }
 
-    pub fn endpoints_for_modality(&self) -> Vec<&'static str> {
-        match self.modality.as_str() {
-            "asr" => vec!["/v1/audio/transcriptions", "/v1/oasp/ws"],
-            "tts" => vec!["/v1/audio/speech", "/v1/oasp/ws"],
-            "image" => vec!["/v1/images/generations"],
-            "vlm" => vec!["/v1/vlm/completions", "/v1/chat/completions"],
-            _ => vec!["/v1/chat/completions", "/v1/responses", "/v1/oasp/ws"],
+    pub fn endpoints_for_modality(&self) -> Vec<String> {
+        if !self.endpoints.is_empty() {
+            return self.endpoints.clone();
         }
+        let defaults: &[&str] = match self.modality.as_str() {
+            "asr" => &["/v1/audio/asr/qwen3", "/v1/audio/transcriptions"],
+            "qwen3_tts" => {
+                if self.model_id.to_ascii_lowercase().contains("base") {
+                    &["/v1/audio/tts/clone"]
+                } else {
+                    &["/v1/audio/tts/qwen3"]
+                }
+            }
+            "tts" => &["/v1/audio/speech", "/v1/oasp/ws"],
+            "image" => &["/v1/images/generations"],
+            "vlm" => &[
+                "/v1/chat/completions",
+                "/v1/responses",
+                "/v1/files",
+                "/v1/oasp/ws",
+            ],
+            _ => &["/v1/chat/completions", "/v1/responses", "/v1/oasp/ws"],
+        };
+        defaults.iter().map(|s| (*s).to_string()).collect()
     }
 }
 
@@ -398,6 +426,9 @@ impl ClusterConfig {
             if !model_ids.insert(m.model_id.clone()) {
                 return Err(format!("duplicate model_id '{}'", m.model_id));
             }
+            if !m.enabled {
+                continue;
+            }
             if m.max_replicas == 0 && m.static_upstreams.is_empty() && !m.local_in_process {
                 return Err(format!(
                     "model '{}' has max_replicas=0 and no static_upstreams",
@@ -423,9 +454,31 @@ impl ClusterConfig {
         Ok(())
     }
 
+    /// Find an **enabled** model policy matching `model_name` (canonical ID or alias).
     pub fn find_model_policy(&self, model_name: &str) -> Option<&ModelPolicy> {
+        self.models
+            .iter()
+            .find(|m| m.enabled && m.matches_model(model_name))
+    }
+
+    /// Find any model policy (enabled or disabled) matching `model_name`.
+    pub fn find_any_model_policy(&self, model_name: &str) -> Option<&ModelPolicy> {
         self.models.iter().find(|m| m.matches_model(model_name))
     }
+
+    /// True if `model_name` is permitted by this config:
+    /// - If explicitly declared in `models[]`, returns `policy.enabled`.
+    /// - Otherwise returns `!self.strict_models`.
+    pub fn is_model_allowed(&self, model_name: &str) -> bool {
+        if let Some(p) = self.find_any_model_policy(model_name) {
+            return p.enabled;
+        }
+        !self.strict_models
+    }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_soft_wired_gb() -> f64 {
@@ -587,8 +640,10 @@ launch_cmd = ["qwen4-serve", "--port", "{port}"]
         let mut cfg2 = ClusterConfig::default();
         cfg2.models.push(ModelPolicy {
             model_id: "broken-dynamic".into(),
+            enabled: true,
             aliases: vec![],
             modality: "llm".into(),
+            endpoints: vec![],
             pinned: false,
             min_replicas: 0,
             max_replicas: 1,
@@ -611,5 +666,53 @@ launch_cmd = ["qwen4-serve", "--port", "{port}"]
             max_output_tokens: None,
         });
         assert!(cfg2.validate().is_err());
+    }
+
+    #[test]
+    fn enabled_flag_and_strict_models_gate_models_cleanly() {
+        let json_cfg = r#"{
+            "strict_models": true,
+            "models": [
+                {
+                    "model_id": "DeepSeek-V4.1-Flash",
+                    "enabled": true,
+                    "aliases": ["deepseek-flash"],
+                    "modality": "vlm",
+                    "static_upstreams": [{"replica_id": "ds0", "base_url": "http://127.0.0.1:8013", "node_id": "ms001"}]
+                },
+                {
+                    "model_id": "Qwen3.5-27B",
+                    "enabled": false,
+                    "aliases": ["qwen3.8-27b"],
+                    "modality": "llm"
+                },
+                {
+                    "model_id": "qwen3-asr",
+                    "enabled": true,
+                    "modality": "asr",
+                    "local_in_process": true
+                },
+                {
+                    "model_id": "qwen3-tts-base",
+                    "enabled": false,
+                    "modality": "qwen3_tts",
+                    "local_in_process": true
+                }
+            ]
+        }"#;
+        let cfg = ClusterConfig::parse_content(json_cfg, Some("json")).unwrap();
+        // Disabled model without launch_cmd still validates cleanly.
+        cfg.validate().unwrap();
+        assert!(cfg.find_model_policy("deepseek-flash").is_some());
+        assert!(cfg.find_model_policy("Qwen3.5-27B").is_none());
+        assert!(cfg.find_model_policy("qwen3.8-27b").is_none());
+        assert!(cfg.is_model_allowed("DeepSeek-V4.1-Flash"));
+        assert!(cfg.is_model_allowed("qwen3-asr"));
+        assert!(!cfg.is_model_allowed("Qwen3.5-27B"));
+        assert!(!cfg.is_model_allowed("qwen3.8-27b"));
+        assert!(!cfg.is_model_allowed("qwen3-tts-base"));
+        // Strict mode rejects undeclared legacy models.
+        assert!(!cfg.is_model_allowed("gpt-sovits"));
+        assert!(!cfg.is_model_allowed("glm-4.7-flash"));
     }
 }

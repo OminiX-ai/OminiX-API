@@ -10,6 +10,9 @@ pub struct ReplicaRouteView {
     pub node_id: String,
     pub active_slots: usize,
     pub max_slots: usize,
+    /// Non-zero when this replica is verified via live `/v1/oasp/kv/directory`
+    /// telemetry to hold warm KV state matching this request's prefix (higher = better).
+    pub kv_warm_score: u64,
 }
 
 /// Result of replica selection for an incoming request.
@@ -97,7 +100,26 @@ pub fn select_replica(
         }
     }
 
-    // 2. Prefix-hash Rendezvous (HRW) sticky affinity
+    // 2. Live `/v1/oasp/kv/directory`-verified warm KV replica (beats blind HRW hashing
+    //    when an overflowed turn warmed a peer replica or another replica rebooted).
+    if let Some((idx, c)) = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.kv_warm_score > 0 && within_headroom(c))
+        .max_by(|(_, a), (_, b)| {
+            a.kv_warm_score
+                .cmp(&b.kv_warm_score)
+                .then_with(|| b.active_slots.cmp(&a.active_slots))
+        })
+    {
+        return Some(ReplicaSelection {
+            index: idx,
+            replica_id: c.replica_id.clone(),
+            affinity_hit: true,
+        });
+    }
+
+    // 3. Prefix-hash Rendezvous (HRW) sticky affinity
     if let Some(key) = prefix_key.filter(|s| !s.is_empty()) {
         let p_hash = fnv1a_64(key.as_bytes());
         if let Some((idx, c)) = candidates
@@ -279,12 +301,14 @@ mod tests {
                 node_id: "ms004".into(),
                 active_slots: 0,
                 max_slots: 4,
+                kv_warm_score: 0,
             },
             ReplicaRouteView {
                 replica_id: "qwen4-ms003-2".into(),
                 node_id: "ms003".into(),
                 active_slots: 0,
                 max_slots: 4,
+                kv_warm_score: 0,
             },
         ];
 
@@ -293,6 +317,14 @@ mod tests {
         let sel2 = select_replica(&replicas, Some("system:You are a coder.\nuser:Fix bug"), None).unwrap();
         assert_eq!(sel1.replica_id, sel2.replica_id);
         assert!(sel1.affinity_hit);
+
+        // Live /v1/oasp/kv/directory warm match overrides blind HRW hashing when within load headroom.
+        let mut dir_warm = replicas.clone();
+        let other_idx = 1 - sel1.index;
+        dir_warm[other_idx].kv_warm_score = 4096;
+        let sel_dir = select_replica(&dir_warm, Some("system:You are a coder.\nuser:Fix bug"), None).unwrap();
+        assert_eq!(sel_dir.replica_id, dir_warm[other_idx].replica_id);
+        assert!(sel_dir.affinity_hit);
 
         // When the sticky replica is heavily loaded, routing overflows to the least-loaded replica.
         let mut skewed = replicas.clone();

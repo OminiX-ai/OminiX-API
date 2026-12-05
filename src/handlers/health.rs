@@ -141,6 +141,11 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
                         if seen_ids.contains(id) {
                             continue;
                         }
+                        if let Some(cluster) = &state.cluster {
+                            if !cluster.is_local_model_allowed(id).await {
+                                continue;
+                            }
+                        }
                         seen_ids.insert(id.to_string());
                     }
                     let mut obj = item.clone();
@@ -162,6 +167,15 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
     if let Some(router) = &state.sglang_router {
         if router.status().await.model_ready {
             for id in router.model_ids() {
+                if seen_ids.contains(&id) {
+                    continue;
+                }
+                if let Some(cluster) = &state.cluster {
+                    if !cluster.is_local_model_allowed(&id).await {
+                        continue;
+                    }
+                }
+                seen_ids.insert(id.clone());
                 data.push(serde_json::json!({
                     "id": id, "object": "model", "created": now,
                     "owned_by": "ominix-sglang", "type": "llm",
@@ -172,12 +186,24 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
         }
     }
 
+    let allow_local = |id: &str| {
+        let cluster = state.cluster.clone();
+        let id = id.to_string();
+        async move {
+            match cluster {
+                Some(c) => c.is_local_model_allowed(&id).await,
+                None => true,
+            }
+        }
+    };
+
     if let Some(ref id) = status.llm {
         let routed_remotely = state
             .sglang_router
             .as_ref()
             .is_some_and(|router| router.routes_model(id));
-        if !routed_remotely {
+        if !routed_remotely && !seen_ids.contains(id) && allow_local(id).await {
+            seen_ids.insert(id.clone());
             let mut entry = serde_json::json!({
                 "id": id,
                 "name": id,
@@ -200,23 +226,29 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
         }
     }
     if let Some(ref id) = status.asr {
-        let endpoint = match id.as_str() {
-            "qwen3-asr" => "/v1/audio/asr/qwen3",
-            "paraformer" => "/v1/audio/asr/paraformer",
-            _ => "/v1/audio/transcriptions",
-        };
-        data.push(serde_json::json!({
-            "id": id, "object": "model", "created": now,
-            "owned_by": "local", "type": "asr",
-            "endpoints": [endpoint, "/v1/audio/transcriptions"]
-        }));
+        if !seen_ids.contains(id) && allow_local(id).await {
+            seen_ids.insert(id.clone());
+            let endpoint = match id.as_str() {
+                "qwen3-asr" => "/v1/audio/asr/qwen3",
+                "paraformer" => "/v1/audio/asr/paraformer",
+                _ => "/v1/audio/transcriptions",
+            };
+            data.push(serde_json::json!({
+                "id": id, "object": "model", "created": now,
+                "owned_by": "local", "type": "asr",
+                "endpoints": [endpoint, "/v1/audio/transcriptions"]
+            }));
+        }
     }
     if let Some(ref id) = status.tts {
-        data.push(serde_json::json!({
-            "id": id, "object": "model", "created": now,
-            "owned_by": "local", "type": "tts",
-            "endpoints": ["/v1/audio/tts/sovits"]
-        }));
+        if !seen_ids.contains(id) && allow_local(id).await {
+            seen_ids.insert(id.clone());
+            data.push(serde_json::json!({
+                "id": id, "object": "model", "created": now,
+                "owned_by": "local", "type": "tts",
+                "endpoints": ["/v1/audio/tts/sovits"]
+            }));
+        }
     }
     // TTS pool models (Qwen3-TTS): scan disk for available models
     // The pool auto-loads these on demand, so report whatever is on disk.
@@ -225,40 +257,49 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
         ("base", "/v1/audio/tts/clone"),
     ] {
         if let Some(name) = find_tts_model_name(variant) {
-            data.push(serde_json::json!({
-                "id": name, "object": "model", "created": now,
-                "owned_by": "local", "type": "qwen3_tts",
-                "endpoints": [endpoint]
-            }));
+            if !seen_ids.contains(&name) && allow_local(&name).await {
+                seen_ids.insert(name.clone());
+                data.push(serde_json::json!({
+                    "id": name, "object": "model", "created": now,
+                    "owned_by": "local", "type": "qwen3_tts",
+                    "endpoints": [endpoint]
+                }));
+            }
         }
     }
     if let Some(ref id) = status.image {
-        data.push(serde_json::json!({
-            "id": id, "object": "model", "created": now,
-            "owned_by": "local", "type": "image",
-            "endpoints": ["/v1/images/generations"]
-        }));
+        if !seen_ids.contains(id) && allow_local(id).await {
+            seen_ids.insert(id.clone());
+            data.push(serde_json::json!({
+                "id": id, "object": "model", "created": now,
+                "owned_by": "local", "type": "image",
+                "endpoints": ["/v1/images/generations"]
+            }));
+        }
     }
     if let Some(ref id) = status.vlm {
-        let mut entry = serde_json::json!({
-            "id": id,
-            "name": id,
-            "object": "model",
-            "created": now,
-            "owned_by": "local",
-            "type": "vlm",
-            "input_modalities": ["text", "image"],
-            "output_modalities": ["text"],
-            "endpoints": ["/v1/vlm/completions", "/v1/chat/completions"]
-        });
-        if let Some(ctx) = status.vlm_context_length {
-            if let Some(map) = entry.as_object_mut() {
-                map.insert("context_window".into(), serde_json::json!(ctx));
-                map.insert("max_model_len".into(), serde_json::json!(ctx));
-                map.insert("context_length".into(), serde_json::json!(ctx));
+        if !seen_ids.contains(id) && allow_local(id).await {
+            seen_ids.insert(id.clone());
+            let mut entry = serde_json::json!({
+                "id": id,
+                "name": id,
+                "object": "model",
+                "created": now,
+                "owned_by": "local",
+                "type": "vlm",
+                "input_modalities": ["text", "image"],
+                "output_modalities": ["text"],
+                "endpoints": ["/v1/vlm/completions", "/v1/chat/completions"]
+            });
+            if let Some(ctx) = status.vlm_context_length {
+                if let Some(map) = entry.as_object_mut() {
+                    map.insert("context_window".into(), serde_json::json!(ctx));
+                    map.insert("max_model_len".into(), serde_json::json!(ctx));
+                    map.insert("context_length".into(), serde_json::json!(ctx));
+                }
             }
+            data.push(entry);
         }
-        data.push(entry);
     }
 
     let mut payload = serde_json::json!({
@@ -359,6 +400,32 @@ pub async fn cluster_rebalance(
             let sc = salvo::http::StatusCode::from_u16(code)
                 .unwrap_or(salvo::http::StatusCode::BAD_REQUEST);
             crate::error::render_error(res, sc, &msg, "cluster_rebalance_error");
+        }
+    }
+    Ok(())
+}
+
+/// POST /v1/cluster/reload - Hot-reload OMINIX_CLUSTER_CONFIG (enable/disable models live without restart)
+#[handler]
+pub async fn cluster_reload(depot: &mut Depot, res: &mut Response) -> Result<(), StatusError> {
+    let state = get_state(depot)?;
+    let Some(cluster) = &state.cluster else {
+        crate::error::render_error(
+            res,
+            salvo::http::StatusCode::SERVICE_UNAVAILABLE,
+            "cluster scheduler not configured (set OMINIX_CLUSTER_CONFIG)",
+            "cluster_disabled",
+        );
+        return Ok(());
+    };
+    match cluster.reload_from_env().await {
+        Ok(report) => {
+            res.render(Json(report));
+        }
+        Err((code, msg)) => {
+            let sc = salvo::http::StatusCode::from_u16(code)
+                .unwrap_or(salvo::http::StatusCode::BAD_REQUEST);
+            crate::error::render_error(res, sc, &msg, "cluster_reload_error");
         }
     }
     Ok(())

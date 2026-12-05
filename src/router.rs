@@ -182,7 +182,8 @@ pub fn build_router(state: AppState) -> Router {
                 .push(
                     Router::with_path("cluster")
                         .push(Router::with_path("state").get(handlers::health::cluster_state))
-                        .push(Router::with_path("rebalance").post(handlers::health::cluster_rebalance)),
+                        .push(Router::with_path("rebalance").post(handlers::health::cluster_rebalance))
+                        .push(Router::with_path("reload").post(handlers::health::cluster_reload)),
                 )
                 // .push(Router::with_path("chat/completions/ascend").post(handlers::chat::chat_completions_ascend))
                 // Audio — model-specific endpoints (preferred)
