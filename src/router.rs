@@ -125,6 +125,12 @@ pub fn build_router(state: AppState) -> Router {
                 .push(Router::with_path("oasp/ws").get(handlers::oasp::oasp_ws))
                 .push(Router::with_path("oasp/state").get(handlers::health::oasp_state))
                 .push(Router::with_path("ominix/ws").get(handlers::responses::ominix_inference_ws))
+                // ADR 0005 Cluster Control Plane
+                .push(
+                    Router::with_path("cluster")
+                        .push(Router::with_path("state").get(handlers::health::cluster_state))
+                        .push(Router::with_path("rebalance").post(handlers::health::cluster_rebalance)),
+                )
                 // .push(Router::with_path("chat/completions/ascend").post(handlers::chat::chat_completions_ascend))
                 // Audio — model-specific endpoints (preferred)
                 .push(Router::with_path("audio")

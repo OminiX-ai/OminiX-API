@@ -23,15 +23,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use salvo::prelude::*;
 use salvo::websocket::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{mpsc, RwLock, Semaphore};
+use tokio::sync::{mpsc, oneshot, RwLock, Semaphore};
 use tokio::task::AbortHandle;
 use tokio_stream::StreamExt;
 
+use crate::cluster::{
+    extract_prefix_key_from_oasp, AcquireOptions, AdmissionEventCallback, AdmissionStatus,
+};
+use crate::inference::{InferenceRequest, TtsRequest};
 use crate::state::AppState;
+use crate::types::{SpeechCloneRequest, SpeechRequest, TranscriptionRequest};
 
 use super::helpers::get_state;
 use super::responses::{execute_responses_local, should_use_upstream, ResponsesUpstream};
@@ -251,6 +257,7 @@ pub struct TaskRecord {
     pub group_id: Option<String>,
     pub modality: String,
     pub model: String,
+    pub replica_id: Option<String>,
     pub state: String,
     pub class: String,
     pub priority: u8,
@@ -392,7 +399,7 @@ impl OaspRuntime {
     }
 
     pub async fn cancel_task(&self, state: &AppState, task_id: &str, reason: &str) -> bool {
-        let (found, abort, already_terminal) = {
+        let (found, abort, already_terminal, replica_id) = {
             let mut tasks = self.tasks.write().await;
             if let Some(rec) = tasks.get_mut(task_id) {
                 let term = matches!(
@@ -400,9 +407,9 @@ impl OaspRuntime {
                     "completed" | "cancelled" | "failed" | "deadline_missed"
                 );
                 let handle = if term { None } else { rec.abort_handle.take() };
-                (true, handle, term)
+                (true, handle, term, rec.replica_id.clone())
             } else {
-                (false, None, true)
+                (false, None, true, None)
             }
         };
         if !found {
@@ -414,7 +421,11 @@ impl OaspRuntime {
         if let Some(h) = abort {
             h.abort();
         }
-        if let Some(up) = state.responses_upstream.as_ref() {
+        if let (Some(cluster), Some(rid)) = (state.cluster.as_ref(), replica_id.as_deref()) {
+            if let Some(up) = cluster.upstream_for_replica(rid).await {
+                let _ = up.cancel_task(task_id).await;
+            }
+        } else if let Some(up) = state.responses_upstream.as_ref() {
             let _ = up.cancel_task(task_id).await;
         }
         self.emit_task_event(
@@ -564,13 +575,22 @@ impl OaspRuntime {
 
         if let Some(straggler_id) = straggler_to_boost {
             let promoted_prio: u8 = 210;
-            {
+            let replica_id = {
                 let mut tasks = self.tasks.write().await;
                 if let Some(t) = tasks.get_mut(&straggler_id) {
                     t.priority = t.priority.max(promoted_prio);
+                    t.replica_id.clone()
+                } else {
+                    None
                 }
-            }
-            if let Some(up) = state.responses_upstream.as_ref() {
+            };
+            if let (Some(cluster), Some(rid)) = (state.cluster.as_ref(), replica_id.as_deref()) {
+                if let Some(up) = cluster.upstream_for_replica(rid).await {
+                    let _ = up
+                        .reprioritize_task(&straggler_id, promoted_prio, Some("interactive"))
+                        .await;
+                }
+            } else if let Some(up) = state.responses_upstream.as_ref() {
                 let _ = up
                     .reprioritize_task(&straggler_id, promoted_prio, Some("interactive"))
                     .await;
@@ -622,11 +642,23 @@ impl OaspRuntime {
     }
 }
 
-/// Build an ADR 0003 `engine/state` snapshot, incorporating live `dsv41-serve` telemetry when available.
+/// Build an ADR 0003 `engine/state` snapshot, incorporating live `dsv41-serve` and ADR 0005 cluster telemetry.
 pub async fn build_oasp_engine_state(state: &AppState) -> Value {
     let active_local = state.active_responses.load(Ordering::Relaxed);
     let stored_local = state.response_store.read().await.len();
     let ctx_count = state.oasp_runtime.contexts.read().await.len();
+
+    if let Some(cluster) = state.cluster.as_ref() {
+        let cluster_reps = cluster.oasp_replicas_json().await;
+        if !cluster_reps.is_empty() {
+            return json!({
+                "ts_ms": now_ms(),
+                "engine_epoch_id": state.oasp_runtime.engine_epoch_id,
+                "stored_contexts": ctx_count,
+                "replicas": cluster_reps,
+            });
+        }
+    }
 
     if let Some(up) = state.responses_upstream.as_ref() {
         if let Some(remote) = up.oasp_state().await {
@@ -776,17 +808,38 @@ pub async fn handle_oasp_frame(
                 .unwrap_or(&state.oasp_runtime.engine_epoch_id)
                 .to_string();
             let mut models = Vec::new();
+            let mut seen_models = HashSet::new();
+            if let Some(cluster) = state.cluster.as_ref() {
+                for adv in cluster.model_advertisements().await {
+                    seen_models.insert(adv.model_id.clone());
+                    models.push(json!({
+                        "id": adv.model_id,
+                        "modality": adv.modality,
+                        "state": adv.state,
+                        "replicas": adv.replicas,
+                        "max_replicas": adv.max_replicas,
+                        "pinned": adv.pinned,
+                        "est_wired_gb": adv.est_wired_gb,
+                        "tp_size": adv.tp_size,
+                        "kv_tiers": ["l1", "l1.5", "l2"],
+                        "preemption_modes": ["pause_in_slot"],
+                    }));
+                }
+            }
             if let Some(replicas) = eng_state.get("replicas").and_then(Value::as_array) {
                 for r in replicas {
                     if let Some(ms) = r.get("models").and_then(Value::as_array) {
                         for m in ms {
                             if let Some(mid) = m.as_str() {
-                                models.push(json!({
-                                    "id": mid,
-                                    "modality": "llm",
-                                    "kv_tiers": ["l1", "l1.5", "l2"],
-                                    "preemption_modes": ["pause_in_slot"],
-                                }));
+                                if seen_models.insert(mid.to_string()) {
+                                    models.push(json!({
+                                        "id": mid,
+                                        "modality": "llm",
+                                        "state": "loaded",
+                                        "kv_tiers": ["l1", "l1.5", "l2"],
+                                        "preemption_modes": ["pause_in_slot"],
+                                    }));
+                                }
                             }
                         }
                     }
@@ -879,9 +932,15 @@ pub async fn handle_oasp_frame(
                 } else {
                     rec.pinned_until_ms = Some(until);
                     let anchor_id = rec.anchor_id.clone();
+                    let replica_id = rec.replica_id.clone();
                     drop(contexts);
                     if let Some(aid) = anchor_id {
                         state.response_store.write().await.pin(&aid, ttl_ms);
+                    }
+                    if let Some(cluster) = state.cluster.as_ref() {
+                        cluster
+                            .register_ctx_pin(ctx_id.to_string(), replica_id, until)
+                            .await;
                     }
                     rpc_ok(
                         req_id,
@@ -907,6 +966,9 @@ pub async fn handle_oasp_frame(
                     drop(contexts);
                     if let Some(aid) = anchor_id {
                         state.response_store.write().await.unpin(&aid);
+                    }
+                    if let Some(cluster) = state.cluster.as_ref() {
+                        cluster.remove_ctx_pin(ctx_id).await;
                     }
                     rpc_ok(req_id, json!({"ok": true, "ctx_id": ctx_id}))
                 }
@@ -1012,13 +1074,13 @@ pub async fn handle_oasp_frame(
                                     idx += 1;
                                 }
                             }
-                            let mut anchors: Vec<String> = Vec::new();
+                            let mut anchors: Vec<(String, String)> = Vec::new();
                             let mut freed = 0u64;
                             for d in &to_drop {
                                 if let Some(rec) = contexts.remove(d) {
                                     freed = freed.saturating_add(rec.token_count);
                                     if let Some(a) = rec.anchor_id {
-                                        anchors.push(a);
+                                        anchors.push((a, rec.replica_id));
                                     }
                                 }
                             }
@@ -1031,9 +1093,18 @@ pub async fn handle_oasp_frame(
                         let _ = tx.send(rpc_err(req_id, code, msg, None));
                     }
                     Ok((dropped_ids, anchors, freed_tokens)) => {
-                        for aid in anchors {
+                        if let Some(cluster) = st.cluster.as_ref() {
+                            for did in &dropped_ids {
+                                cluster.remove_ctx_pin(did).await;
+                            }
+                        }
+                        for (aid, rid) in anchors {
                             st.response_store.write().await.remove(&aid);
-                            if let Some(up) = st.responses_upstream.as_ref() {
+                            if let Some(cluster) = st.cluster.as_ref() {
+                                if let Some(up) = cluster.upstream_for_replica(&rid).await {
+                                    let _ = up.delete_id(&aid).await;
+                                }
+                            } else if let Some(up) = st.responses_upstream.as_ref() {
                                 let _ = up.delete_id(&aid).await;
                             }
                         }
@@ -1297,15 +1368,22 @@ pub async fn handle_oasp_frame(
                     Some(rec) => {
                         rec.priority = eff_prio;
                         rec.class = eff_class.clone();
-                        Ok(())
+                        Ok(rec.replica_id.clone())
                     }
                 }
             };
-            if let Err((code, msg)) = check {
-                let _ = out_tx.send(rpc_err(req_id, code, msg, None));
-                return;
-            }
-            if let Some(up) = state.responses_upstream.as_ref() {
+            let replica_id = match check {
+                Ok(rid) => rid,
+                Err((code, msg)) => {
+                    let _ = out_tx.send(rpc_err(req_id, code, msg, None));
+                    return;
+                }
+            };
+            if let (Some(cluster), Some(rid)) = (state.cluster.as_ref(), replica_id.as_deref()) {
+                if let Some(up) = cluster.upstream_for_replica(rid).await {
+                    let _ = up.reprioritize_task(&tid, eff_prio, Some(&eff_class)).await;
+                }
+            } else if let Some(up) = state.responses_upstream.as_ref() {
                 let _ = up.reprioritize_task(&tid, eff_prio, Some(&eff_class)).await;
             }
             state
@@ -1504,8 +1582,97 @@ async fn handle_ctx_fork(
         body["x_ominix_cache"]["pin_ttl_ms"] = json!(ttl);
     }
 
+    let mut selected_replica_id: Option<String> = None;
     let (anchor_id, token_count, cached_tokens, tier, semantic_cp) = if warm == "none" {
         (None, 0u64, 0u64, "cold".to_string(), Value::Null)
+    } else if let Some(cluster) = state.cluster.as_ref() {
+        if cluster.routes_model(&model).await {
+            let prefix_key = extract_prefix_key_from_oasp(params, parent_ctx_id.as_deref());
+            let opts = AcquireOptions {
+                prefix_key,
+                preferred_replica_id: parent_rec.as_ref().map(|p| p.replica_id.clone()),
+                schedule_class: "interactive".to_string(),
+                priority: 220,
+            };
+            let lease = cluster
+                .acquire_replica(&model, opts, None)
+                .await
+                .map_err(|e| (-32000, e.to_string()))?;
+            selected_replica_id = Some(lease.replica_id.clone());
+            let up = lease.responses_upstream();
+            let (status, val) = up
+                .post_json(&body)
+                .await
+                .map_err(|(s, m)| (if s == 404 { -32010 } else { -32000 }, m))?;
+            drop(lease);
+            if status != 200 {
+                let code = if status == 404 { -32010 } else { -32000 };
+                let msg = val
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cluster upstream ctx.fork failed")
+                    .to_string();
+                return Err((code, msg));
+            }
+            let aid = val.get("id").and_then(Value::as_str).map(str::to_string);
+            let in_tok = val.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let cached = val
+                .pointer("/usage/input_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tier = if warm == "eager" {
+                "l1".to_string()
+            } else {
+                val.pointer("/usage/kv_tier")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cold")
+                    .to_string()
+            };
+            let cp = val.pointer("/usage/semantic_checkpoint").cloned().unwrap_or(Value::Null);
+            (aid, in_tok, cached, tier, cp)
+        } else if let Some(up) = should_use_upstream(state, &body) {
+            let (status, val) = up
+                .post_json(&body)
+                .await
+                .map_err(|(s, m)| (if s == 404 { -32010 } else { -32000 }, m))?;
+            if status != 200 {
+                let code = if status == 404 { -32010 } else { -32000 };
+                let msg = val
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("upstream ctx.fork failed")
+                    .to_string();
+                return Err((code, msg));
+            }
+            let aid = val.get("id").and_then(Value::as_str).map(str::to_string);
+            let in_tok = val.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let cached = val
+                .pointer("/usage/input_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let tier = if warm == "eager" {
+                "l1".to_string()
+            } else {
+                val.pointer("/usage/kv_tier")
+                    .and_then(Value::as_str)
+                    .unwrap_or("cold")
+                    .to_string()
+            };
+            let cp = val.pointer("/usage/semantic_checkpoint").cloned().unwrap_or(Value::Null);
+            (aid, in_tok, cached, tier, cp)
+        } else {
+            let (val, _) = execute_responses_local(state, &body)
+                .await
+                .map_err(|(s, m)| (if s == 404 { -32010 } else { -32000 }, m))?;
+            let aid = val.get("id").and_then(Value::as_str).map(str::to_string);
+            let in_tok = val.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let cached = val
+                .pointer("/usage/input_tokens_details/cached_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cp = val.pointer("/usage/semantic_checkpoint").cloned().unwrap_or(Value::Null);
+            (aid, in_tok, cached, "l1".to_string(), cp)
+        }
     } else if let Some(up) = should_use_upstream(state, &body) {
         let (status, val) = up
             .post_json(&body)
@@ -1551,14 +1718,21 @@ async fn handle_ctx_fork(
     };
 
     let ctx_id = next_id("ctx");
-    let replica_id = if state.responses_upstream.is_some() {
-        "ds4f-0".to_string()
-    } else if state.sglang_router.is_some() {
-        "sglang-0".to_string()
-    } else {
-        "mlx-local-0".to_string()
-    };
+    let replica_id = selected_replica_id.unwrap_or_else(|| {
+        if state.responses_upstream.is_some() {
+            "ds4f-0".to_string()
+        } else if state.sglang_router.is_some() {
+            "sglang-0".to_string()
+        } else {
+            "mlx-local-0".to_string()
+        }
+    });
     let pinned_until_ms = pin_ttl_ms.map(|ttl| now_ms().saturating_add(ttl.min(600_000)));
+    if let (Some(cluster), Some(until)) = (state.cluster.as_ref(), pinned_until_ms) {
+        cluster
+            .register_ctx_pin(ctx_id.clone(), replica_id.clone(), until)
+            .await;
+    }
     let rec = ContextRecord {
         ctx_id: ctx_id.clone(),
         parent_ctx_id: parent_ctx_id.clone(),
@@ -1627,16 +1801,76 @@ async fn handle_task_submit(
         .get("modality")
         .and_then(Value::as_str)
         .unwrap_or("llm")
-        .to_string();
-    if modality != "llm" {
+        .to_ascii_lowercase();
+    if !matches!(modality.as_str(), "llm" | "asr" | "tts") {
         let _ = out_tx.send(rpc_err(
             req_id,
             -32030,
-            format!("modality '{modality}' is not yet wired on this OASP worker (Phase 1 supports 'llm')"),
+            format!(
+                "modality '{modality}' is not supported on this OASP worker (supported: 'llm', 'asr', 'tts')"
+            ),
             None,
         ));
         return;
     }
+
+    // Validate required multimodal payload before reserving group membership / task state.
+    let asr_file = if modality == "asr" {
+        let f = params
+            .get("file")
+            .or_else(|| params.get("audio"))
+            .or_else(|| params.pointer("/input/file"))
+            .or_else(|| params.pointer("/input/audio"))
+            .or_else(|| params.pointer("/delta/file"))
+            .or_else(|| params.pointer("/delta/audio"))
+            .or_else(|| params.get("delta"))
+            .or_else(|| params.get("input"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match f {
+            Some(v) => Some(v),
+            None => {
+                let _ = out_tx.send(rpc_err(
+                    req_id,
+                    -32602,
+                    "modality 'asr' requires 'file' or 'audio' (base64 audio or URL/path)",
+                    None,
+                ));
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let tts_text = if modality == "tts" {
+        let t = params
+            .get("text")
+            .or_else(|| params.pointer("/input/text"))
+            .or_else(|| params.pointer("/delta/text"))
+            .or_else(|| params.get("input"))
+            .or_else(|| params.get("delta"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match t {
+            Some(v) => Some(v),
+            None => {
+                let _ = out_tx.send(rpc_err(
+                    req_id,
+                    -32602,
+                    "modality 'tts' requires 'text' or 'input' string",
+                    None,
+                ));
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     let group_id = params
         .get("group_id")
@@ -1752,7 +1986,11 @@ async fn handle_task_submit(
         .and_then(Value::as_bool)
         .unwrap_or_else(|| class_default_preemptible(&class));
 
-    let replica_id = if state.responses_upstream.is_some() {
+    let replica_id = if modality == "asr" || modality == "tts" {
+        "mlx-local-0"
+    } else if state.cluster.is_some() {
+        "cluster-pending"
+    } else if state.responses_upstream.is_some() {
         "ds4f-0"
     } else if state.sglang_router.is_some() {
         "sglang-0"
@@ -1820,6 +2058,7 @@ async fn handle_task_submit(
                 group_id: group_id.clone(),
                 modality: modality.clone(),
                 model: model.clone(),
+                replica_id: None,
                 state: "queued".to_string(),
                 class: class.clone(),
                 priority,
@@ -1837,6 +2076,7 @@ async fn handle_task_submit(
 
     let admit_result = json!({
         "task_id": task_id,
+        "modality": modality,
         "replica_id": replica_id,
         "state": "queued",
         "deduplicated": false,
@@ -1859,8 +2099,11 @@ async fn handle_task_submit(
     let tid_exec = task_id.clone();
     let owner_exec = principal.id.clone();
     let parent_ctx_exec = ctx_id.clone();
+    let preferred_replica_exec = ctx_rec.as_ref().map(|c| c.replica_id.clone());
     let model_exec = model.clone();
     let replica_exec = replica_id.to_string();
+    let modality_exec = modality.clone();
+    let params_exec = params;
 
     let handle = tokio::spawn(async move {
         let t_submit = Instant::now();
@@ -1868,7 +2111,7 @@ async fn handle_task_submit(
             .oasp_runtime
             .emit_task_event(
                 &tid_exec,
-                json!({"type": "task.queued", "class": class, "priority": priority}),
+                json!({"type": "task.queued", "modality": modality_exec, "class": class, "priority": priority}),
             )
             .await;
 
@@ -1880,6 +2123,161 @@ async fn handle_task_submit(
         } else {
             None
         };
+
+        if modality_exec == "asr" {
+            if let Some(cluster) = st_exec.cluster.as_ref() {
+                let _ = cluster
+                    .maybe_defer_for_contention(&model_exec, "ms001", &class, priority, None)
+                    .await;
+            }
+            run_local_oasp_asr_task(
+                &st_exec,
+                &tid_exec,
+                model_exec,
+                asr_file.unwrap_or_default(),
+                &params_exec,
+                t_submit,
+            )
+            .await;
+            return;
+        }
+
+        if modality_exec == "tts" {
+            if let Some(cluster) = st_exec.cluster.as_ref() {
+                let _ = cluster
+                    .maybe_defer_for_contention(&model_exec, "ms001", &class, priority, None)
+                    .await;
+            }
+            run_local_oasp_tts_task(
+                &st_exec,
+                &tid_exec,
+                model_exec,
+                tts_text.unwrap_or_default(),
+                &params_exec,
+                t_submit,
+            )
+            .await;
+            return;
+        }
+
+        // ADR 0005 multi-upstream cluster routing with lazy-load `task.queued` (`loading_model`)
+        // and Mode A contention-deferral events!
+        if let Some(cluster) = st_exec.cluster.as_ref().cloned() {
+            if cluster.routes_model(&model_exec).await {
+                let prefix_key =
+                    extract_prefix_key_from_oasp(&params_exec, parent_ctx_exec.as_deref());
+                let opts = AcquireOptions {
+                    prefix_key,
+                    preferred_replica_id: preferred_replica_exec,
+                    schedule_class: class.clone(),
+                    priority,
+                };
+                let (adm_tx, mut adm_rx) = mpsc::unbounded_channel::<AdmissionStatus>();
+                let st_ev = st_exec.clone();
+                let tid_ev = tid_exec.clone();
+                let class_ev = class.clone();
+                let ev_forwarder = tokio::spawn(async move {
+                    while let Some(ev) = adm_rx.recv().await {
+                        match ev {
+                            AdmissionStatus::LoadingModel {
+                                model_id,
+                                node_id,
+                                queue_position,
+                            } => {
+                                st_ev
+                                    .oasp_runtime
+                                    .emit_task_event(
+                                        &tid_ev,
+                                        json!({
+                                            "type": "task.queued",
+                                            "reason": "loading_model",
+                                            "model": model_id,
+                                            "node_id": node_id,
+                                            "queue_position": queue_position,
+                                            "class": class_ev,
+                                            "priority": priority,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            AdmissionStatus::ContentionDeferred {
+                                model_id,
+                                node_id,
+                                primary_active_slots,
+                                defer_ms,
+                            } => {
+                                st_ev
+                                    .oasp_runtime
+                                    .emit_task_event(
+                                        &tid_ev,
+                                        json!({
+                                            "type": "task.queued",
+                                            "reason": "contention_deferral",
+                                            "model": model_id,
+                                            "node_id": node_id,
+                                            "primary_active_slots": primary_active_slots,
+                                            "defer_ms": defer_ms,
+                                            "class": class_ev,
+                                            "priority": priority,
+                                        }),
+                                    )
+                                    .await;
+                            }
+                            AdmissionStatus::ReplicaSelected { .. } => {}
+                        }
+                    }
+                });
+                let cb: AdmissionEventCallback = Arc::new(move |ev| {
+                    let _ = adm_tx.send(ev);
+                });
+                let lease_res = cluster.acquire_replica(&model_exec, opts, Some(cb)).await;
+                let _ = ev_forwarder.await;
+
+                match lease_res {
+                    Ok(lease) => {
+                        if let Some(rec) = st_exec.oasp_runtime.tasks.write().await.get_mut(&tid_exec)
+                        {
+                            rec.replica_id = Some(lease.replica_id.clone());
+                        }
+                        let up = lease.responses_upstream();
+                        let rid = lease.replica_id.clone();
+                        run_upstream_oasp_task(
+                            &st_exec,
+                            &up,
+                            &tid_exec,
+                            owner_exec,
+                            parent_ctx_exec,
+                            model_exec,
+                            rid,
+                            cache_write,
+                            body,
+                            t_submit,
+                        )
+                        .await;
+                        drop(lease);
+                    }
+                    Err(err) => {
+                        st_exec
+                            .oasp_runtime
+                            .emit_task_event(
+                                &tid_exec,
+                                json!({
+                                    "type": "task.failed",
+                                    "status": err.http_status(),
+                                    "code": err.error_code(),
+                                    "message": err.to_string(),
+                                }),
+                            )
+                            .await;
+                        st_exec
+                            .oasp_runtime
+                            .on_task_terminal(&st_exec, &tid_exec, "failed")
+                            .await;
+                    }
+                }
+                return;
+            }
+        }
 
         if let Some(up) = should_use_upstream(&st_exec, &body).cloned() {
             run_upstream_oasp_task(
@@ -2286,6 +2684,311 @@ async fn run_local_oasp_task(
                     json!({"type": "task.failed", "status": status, "message": msg}),
                 )
                 .await;
+    state.oasp_runtime.on_task_terminal(state, task_id, "failed").await;
+        }
+    }
+}
+
+/// Execute an OASP `modality: "asr"` task via `state.inference_tx` (`InferenceRequest::Transcribe`).
+async fn run_local_oasp_asr_task(
+    state: &AppState,
+    task_id: &str,
+    model: String,
+    file: String,
+    params: &Value,
+    t_submit: Instant,
+) {
+    let language = params
+        .get("language")
+        .or_else(|| params.pointer("/input/language"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let expected_backend = match model.to_ascii_lowercase().as_str() {
+        m if m.contains("qwen3-asr") => Some("qwen3-asr".to_string()),
+        m if m.contains("paraformer") => Some("paraformer".to_string()),
+        _ => None,
+    };
+    let req = TranscriptionRequest {
+        file,
+        model: Some(model.clone()),
+        language,
+        response_format: Some("json".to_string()),
+    };
+    let (resp_tx, resp_rx) = oneshot::channel();
+    if state
+        .inference_tx
+        .send(InferenceRequest::Transcribe {
+            request: req,
+            expected_backend,
+            response_tx: resp_tx,
+        })
+        .await
+        .is_err()
+    {
+        state
+            .oasp_runtime
+            .emit_task_event(
+                task_id,
+                json!({"type": "task.failed", "status": 500, "message": "inference channel closed"}),
+            )
+            .await;
+        state.oasp_runtime.on_task_terminal(state, task_id, "failed").await;
+        return;
+    }
+
+    match tokio::time::timeout(Duration::from_secs(300), resp_rx).await {
+        Ok(Ok(Ok(trans))) => {
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({
+                        "type": "task.delta",
+                        "kind": "transcript",
+                        "delta": trans.text,
+                        "language": trans.language,
+                    }),
+                )
+                .await;
+            let total_ms = t_submit.elapsed().as_millis() as u64;
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({
+                        "type": "task.completed",
+                        "status": "completed",
+                        "modality": "asr",
+                        "model": model,
+                        "text": trans.text,
+                        "output": [{
+                            "type": "transcript",
+                            "text": trans.text,
+                            "language": trans.language,
+                            "duration": trans.duration,
+                        }],
+                        "timing": { "ttft_ms": total_ms, "total_ms": total_ms },
+                    }),
+                )
+                .await;
+            state.oasp_runtime.on_task_terminal(state, task_id, "completed").await;
+        }
+        Ok(Ok(Err(e))) => {
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({"type": "task.failed", "status": 500, "message": format!("ASR failed: {e}")}),
+                )
+                .await;
+            state.oasp_runtime.on_task_terminal(state, task_id, "failed").await;
+        }
+        Ok(Err(_)) => {
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({"type": "task.failed", "status": 500, "message": "ASR worker dropped response"}),
+                )
+                .await;
+            state.oasp_runtime.on_task_terminal(state, task_id, "failed").await;
+        }
+        Err(_) => {
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({"type": "task.failed", "status": 504, "message": "ASR timed out"}),
+                )
+                .await;
+            state.oasp_runtime.on_task_terminal(state, task_id, "failed").await;
+        }
+    }
+}
+
+/// Execute an OASP `modality: "tts"` task via `state.inference_tx`
+/// (`InferenceRequest::Qwen3Tts` by default, or `InferenceRequest::Speech` for GPT-SoVITS).
+async fn run_local_oasp_tts_task(
+    state: &AppState,
+    task_id: &str,
+    model: String,
+    text: String,
+    params: &Value,
+    t_submit: Instant,
+) {
+    let voice = params
+        .get("voice")
+        .or_else(|| params.pointer("/input/voice"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let language = params
+        .get("language")
+        .or_else(|| params.pointer("/input/language"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let speed = params
+        .get("speed")
+        .or_else(|| params.pointer("/input/speed"))
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+    let instruct = params
+        .get("instruct")
+        .or_else(|| params.get("prompt"))
+        .or_else(|| params.pointer("/input/instruct"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let response_format = params
+        .get("response_format")
+        .or_else(|| params.get("format"))
+        .or_else(|| params.pointer("/input/response_format"))
+        .and_then(Value::as_str)
+        .unwrap_or("wav")
+        .to_string();
+    let reference_audio_b64 = params
+        .get("reference_audio")
+        .or_else(|| params.pointer("/input/reference_audio"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let (resp_tx, resp_rx) = oneshot::channel();
+    let inf_req = if model.to_ascii_lowercase().contains("sovits") {
+        InferenceRequest::Speech {
+            request: SpeechRequest {
+                model: Some(model.clone()),
+                input: text,
+                voice,
+                response_format: response_format.clone(),
+                speed,
+                reference_audio: reference_audio_b64,
+                language,
+                instruct,
+            },
+            response_tx: resp_tx,
+        }
+    } else if let Some(ref ref_b64) = reference_audio_b64 {
+        let audio_bytes = match base64::engine::general_purpose::STANDARD.decode(ref_b64) {
+            Ok(b) => b,
+            Err(e) => {
+                state
+                    .oasp_runtime
+                    .emit_task_event(
+                        task_id,
+                        json!({"type": "task.failed", "status": 400, "message": format!("invalid reference_audio base64: {e}")}),
+                    )
+                    .await;
+                state.oasp_runtime.on_task_terminal(state, task_id, "failed").await;
+                return;
+            }
+        };
+        InferenceRequest::Qwen3Tts(TtsRequest::SpeechClone {
+            request: SpeechCloneRequest {
+                input: text,
+                reference_audio: audio_bytes,
+                language: language.unwrap_or_else(|| "chinese".to_string()),
+                speed,
+                instruct,
+            },
+            response_tx: resp_tx,
+        })
+    } else {
+        InferenceRequest::Qwen3Tts(TtsRequest::Speech {
+            request: SpeechRequest {
+                model: Some(model.clone()),
+                input: text,
+                voice,
+                response_format: response_format.clone(),
+                speed,
+                reference_audio: None,
+                language,
+                instruct,
+            },
+            response_tx: resp_tx,
+        })
+    };
+
+    if state.inference_tx.send(inf_req).await.is_err() {
+        state
+            .oasp_runtime
+            .emit_task_event(
+                task_id,
+                json!({"type": "task.failed", "status": 500, "message": "inference channel closed"}),
+            )
+            .await;
+        state.oasp_runtime.on_task_terminal(state, task_id, "failed").await;
+        return;
+    }
+
+    match tokio::time::timeout(Duration::from_secs(300), resp_rx).await {
+        Ok(Ok(Ok(audio_bytes))) => {
+            let audio_b64 = base64::engine::general_purpose::STANDARD.encode(&audio_bytes);
+            let byte_len = audio_bytes.len();
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({
+                        "type": "task.delta",
+                        "kind": "audio",
+                        "format": response_format,
+                        "sample_rate": 24_000,
+                        "audio_base64": audio_b64,
+                        "bytes": byte_len,
+                    }),
+                )
+                .await;
+            let total_ms = t_submit.elapsed().as_millis() as u64;
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({
+                        "type": "task.completed",
+                        "status": "completed",
+                        "modality": "tts",
+                        "model": model,
+                        "output": [{
+                            "type": "audio",
+                            "format": response_format,
+                            "sample_rate": 24_000,
+                            "audio_base64": audio_b64,
+                            "bytes": byte_len,
+                        }],
+                        "timing": { "ttft_ms": total_ms, "total_ms": total_ms },
+                    }),
+                )
+                .await;
+            state.oasp_runtime.on_task_terminal(state, task_id, "completed").await;
+        }
+        Ok(Ok(Err(e))) => {
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({"type": "task.failed", "status": 500, "message": format!("TTS failed: {e}")}),
+                )
+                .await;
+            state.oasp_runtime.on_task_terminal(state, task_id, "failed").await;
+        }
+        Ok(Err(_)) => {
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({"type": "task.failed", "status": 500, "message": "TTS worker dropped response"}),
+                )
+                .await;
+            state.oasp_runtime.on_task_terminal(state, task_id, "failed").await;
+        }
+        Err(_) => {
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({"type": "task.failed", "status": 504, "message": "TTS timed out"}),
+                )
+                .await;
             state.oasp_runtime.on_task_terminal(state, task_id, "failed").await;
         }
     }
@@ -2483,6 +3186,7 @@ mod tests {
             responses_upstream: None,
             active_responses: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             oasp_runtime: Arc::new(OaspRuntime::with_replay_capacity(replay_cap)),
+            cluster: None,
         }
     }
 
@@ -2764,6 +3468,358 @@ mod tests {
         drop(w);
         drop(reader);
         drop(state);
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn oasp_multimodal_asr_tts_and_cluster_loading_model_events() {
+        use crate::cluster::node_agent::{
+            build_node_agent_router, MemoryTelemetry, NodeAgentConfig, NodeAgentRuntime,
+            StartWorkerRequest, WorkerHandle, WorkerInfo,
+        };
+        use crate::cluster::policy::{ClusterConfig, ClusterMode, ModelPolicy, NodeConfig};
+        use crate::cluster::ClusterScheduler;
+        use crate::types::TranscriptionResponse;
+
+        // Mock local inference thread handling ASR (`Transcribe`) and TTS (`Qwen3Tts::Speech`, `SpeechClone`).
+        let (tx, mut rx) = mpsc::channel::<InferenceRequest>(32);
+        let worker = tokio::spawn(async move {
+            while let Some(req) = rx.recv().await {
+                match req {
+                    InferenceRequest::Transcribe {
+                        request,
+                        response_tx,
+                        ..
+                    } => {
+                        let _ = response_tx.send(Ok(TranscriptionResponse {
+                            text: format!("transcript:{}", request.file),
+                            language: request.language.or(Some("en".into())),
+                            duration: Some(1.25),
+                        }));
+                    }
+                    InferenceRequest::Qwen3Tts(TtsRequest::Speech {
+                        request,
+                        response_tx,
+                    }) => {
+                        let wav = format!("RIFF-MOCK-TTS:{}", request.input).into_bytes();
+                        let _ = response_tx.send(Ok(wav));
+                    }
+                    InferenceRequest::Qwen3Tts(TtsRequest::SpeechClone {
+                        request,
+                        response_tx,
+                    }) => {
+                        let wav = format!(
+                            "RIFF-MOCK-CLONE:{}:{}",
+                            request.input,
+                            request.reference_audio.len()
+                        )
+                        .into_bytes();
+                        let _ = response_tx.send(Ok(wav));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        // Spin up a mock `ominix-node` hosting a cold `Qwen4-35B-A3B` Responses worker (80ms boot).
+        let agent_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let node_rt = Arc::new(NodeAgentRuntime::with_hooks(
+            NodeAgentConfig {
+                node_id: "ms004".into(),
+                advertise_host: "127.0.0.1".into(),
+                port_range_start: 0,
+                port_range_end: 0,
+                total_mem_gb: Some(256.0),
+                hard_wired_gb: 200.0,
+                token: None,
+            },
+            Arc::new(|workers: &[WorkerInfo]| {
+                let extra: f64 = workers.iter().map(|w| w.est_wired_gb).sum();
+                MemoryTelemetry {
+                    total_gb: 256.0,
+                    wired_gb: 115.5 + extra,
+                    active_gb: 40.0,
+                    free_reclaimable_gb: 90.0 - extra,
+                    ..MemoryTelemetry::default()
+                }
+            }),
+            Some(Arc::new(
+                |_wid: String, port: u16, _req: StartWorkerRequest| {
+                    Box::pin(async move {
+                        let (stop_tx, stop_rx) = oneshot::channel::<()>();
+                        #[handler]
+                        async fn h_ok(res: &mut Response) {
+                            res.render(Json(json!({"status": "ok"})));
+                        }
+                        #[handler]
+                        async fn h_resp(res: &mut Response) {
+                            let ev1 = json!({"type": "response.output_text.delta", "delta": "hello from cold qwen4"});
+                            let ev2 = json!({
+                                "type": "response.completed",
+                                "response": {
+                                    "id": "resp_qwen4_1",
+                                    "object": "response",
+                                    "status": "completed",
+                                    "model": "Qwen4-35B-A3B",
+                                    "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "hello from cold qwen4"}]}],
+                                    "usage": {"input_tokens": 12, "output_tokens": 5, "total_tokens": 17, "kv_tier": "l1"}
+                                }
+                            });
+                            res.headers_mut().insert(
+                                salvo::http::header::CONTENT_TYPE,
+                                "text/event-stream".parse().unwrap(),
+                            );
+                            res.write_body(format!("data: {ev1}\n\ndata: {ev2}\n\ndata: [DONE]\n\n"))
+                                .ok();
+                        }
+                        let router = Router::new()
+                            .push(Router::with_path("health").get(h_ok))
+                            .push(Router::with_path("v1/responses").post(h_resp));
+                        let join = tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            let acceptor =
+                                TcpListener::new(format!("127.0.0.1:{port}")).bind().await;
+                            let server = Server::new(acceptor);
+                            tokio::select! {
+                                _ = server.serve(router) => {}
+                                _ = stop_rx => {}
+                            }
+                        });
+                        Ok((
+                            WorkerHandle::InProcess {
+                                stop_tx: Some(stop_tx),
+                                join,
+                            },
+                            None,
+                        ))
+                    })
+                },
+            )),
+        ));
+        let agent_router = build_node_agent_router(node_rt);
+        let agent_acc = TcpListener::new(format!("127.0.0.1:{agent_port}"))
+            .bind()
+            .await;
+        let agent_task = tokio::spawn(async move {
+            Server::new(agent_acc).serve(agent_router).await;
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let cluster_cfg = ClusterConfig {
+            mode: ClusterMode::ModeA,
+            nodes: vec![NodeConfig {
+                node_id: "ms004".into(),
+                agent_url: format!("http://127.0.0.1:{agent_port}"),
+                worker_host: Some("127.0.0.1".into()),
+                total_mem_gb: 256.0,
+                soft_wired_gb: None,
+                hard_wired_gb: None,
+                port_range_start: 8014,
+                port_range_end: 8080,
+                token: None,
+                roles: vec![],
+                dedicated_elastic: false,
+                preference_penalty_gb: 0.0,
+            }],
+            models: vec![ModelPolicy {
+                model_id: "Qwen4-35B-A3B".into(),
+                aliases: vec![],
+                modality: "llm".into(),
+                pinned: false,
+                min_replicas: 0,
+                max_replicas: 1,
+                idle_ttl_secs: 600,
+                min_resident_secs: 120,
+                est_wired_gb: 24.0,
+                tp_size: 1,
+                launch_cmd: vec!["mock".into()],
+                launch_env: HashMap::new(),
+                health_path: "/health".into(),
+                startup_timeout_secs: 10,
+                max_slots: 8,
+                scale_out_queue_depth: None,
+                scale_out_sustain_ms: None,
+                preferred_nodes: vec!["ms004".into()],
+                static_upstreams: vec![],
+                is_primary_distributed: false,
+                local_in_process: false,
+                max_model_len: None,
+                max_output_tokens: None,
+            }],
+            ..ClusterConfig::default()
+        };
+        let sched = ClusterScheduler::new(cluster_cfg);
+        sched.refresh_node_telemetry().await;
+
+        let mut state = test_state(tx, 64);
+        state.cluster = Some(sched.clone());
+        let alice = PrincipalContext::for_principal("tenant:alice", true, 255);
+
+        // 1. oasp/hello advertises cold Qwen4 model with state: "cold"
+        let hello = call_inproc(
+            &state,
+            &alice,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "oasp/hello", "params": {"telemetry": {"engine_state_interval_ms": 0}}}),
+        )
+        .await;
+        let models = hello["result"]["models"].as_array().unwrap();
+        let qwen_m = models.iter().find(|m| m["id"] == "Qwen4-35B-A3B").unwrap();
+        assert_eq!(qwen_m["state"], "cold");
+
+        // 2. OASP task.submit modality="asr" routes through state.inference_tx and emits transcript delta + completed
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let mut push_h = None;
+        handle_oasp_frame(
+            &json!({
+                "jsonrpc": "2.0", "id": 10, "method": "task.submit",
+                "params": {"modality": "asr", "model": "qwen3-asr", "file": "ZmFrZV9hdWRpbw==", "language": "en"}
+            })
+            .to_string(),
+            &state,
+            &alice,
+            &out_tx,
+            &mut push_h,
+        )
+        .await;
+        let mut saw_asr_completed = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !saw_asr_completed {
+            if let Ok(Some(raw)) = tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await {
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                if v.pointer("/params/type") == Some(&json!("task.completed"))
+                    && v.pointer("/params/modality") == Some(&json!("asr"))
+                {
+                    assert_eq!(v["params"]["text"], "transcript:ZmFrZV9hdWRpbw==");
+                    saw_asr_completed = true;
+                }
+            }
+        }
+        assert!(saw_asr_completed, "expected OASP ASR task.completed event");
+
+        // 3. OASP task.submit modality="tts" (preset + clone) routes through state.inference_tx
+        handle_oasp_frame(
+            &json!({
+                "jsonrpc": "2.0", "id": 11, "method": "task.submit",
+                "params": {"modality": "tts", "model": "qwen3-tts", "text": "Hello cluster!", "voice": "vivian"}
+            })
+            .to_string(),
+            &state,
+            &alice,
+            &out_tx,
+            &mut push_h,
+        )
+        .await;
+        let mut saw_tts_completed = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !saw_tts_completed {
+            if let Ok(Some(raw)) = tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await {
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                if v.pointer("/params/type") == Some(&json!("task.completed"))
+                    && v.pointer("/params/modality") == Some(&json!("tts"))
+                {
+                    let b64 = v["params"]["output"][0]["audio_base64"].as_str().unwrap();
+                    let decoded = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+                    assert_eq!(decoded, b"RIFF-MOCK-TTS:Hello cluster!");
+                    saw_tts_completed = true;
+                }
+            }
+        }
+        assert!(saw_tts_completed, "expected OASP TTS task.completed event");
+
+        // 4. OASP task.submit modality="tts" with reference_audio exercises SpeechClone
+        let ref_b64 = base64::engine::general_purpose::STANDARD.encode(b"FAKE_REF_WAV_BYTES");
+        handle_oasp_frame(
+            &json!({
+                "jsonrpc": "2.0", "id": 12, "method": "task.submit",
+                "params": {"modality": "tts", "text": "Cloned voice", "reference_audio": ref_b64}
+            })
+            .to_string(),
+            &state,
+            &alice,
+            &out_tx,
+            &mut push_h,
+        )
+        .await;
+        let mut saw_clone_completed = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && !saw_clone_completed {
+            if let Ok(Some(raw)) = tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await {
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                if v.pointer("/params/type") == Some(&json!("task.completed"))
+                    && v.pointer("/params/modality") == Some(&json!("tts"))
+                {
+                    let b64 = v["params"]["output"][0]["audio_base64"].as_str().unwrap();
+                    let decoded = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
+                    assert_eq!(decoded, b"RIFF-MOCK-CLONE:Cloned voice:18");
+                    saw_clone_completed = true;
+                }
+            }
+        }
+        assert!(saw_clone_completed, "expected OASP TTS clone task.completed event");
+
+        // 5. OASP task.submit for cold Qwen4 emits `task.queued` with `reason: "loading_model"` then completes!
+        handle_oasp_frame(
+            &json!({
+                "jsonrpc": "2.0", "id": 13, "method": "task.submit",
+                "params": {"modality": "llm", "model": "Qwen4-35B-A3B", "delta": "Wake up cold model"}
+            })
+            .to_string(),
+            &state,
+            &alice,
+            &out_tx,
+            &mut push_h,
+        )
+        .await;
+        let mut saw_loading_model = false;
+        let mut output_ctx_id: Option<String> = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && output_ctx_id.is_none() {
+            if let Ok(Some(raw)) = tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await {
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                if v.pointer("/params/type") == Some(&json!("task.queued"))
+                    && v.pointer("/params/reason") == Some(&json!("loading_model"))
+                {
+                    saw_loading_model = true;
+                }
+                if v.pointer("/params/type") == Some(&json!("task.completed"))
+                    && v.pointer("/params/output_ctx_id").and_then(Value::as_str).is_some()
+                {
+                    output_ctx_id = v["params"]["output_ctx_id"].as_str().map(str::to_string);
+                }
+            }
+        }
+        assert!(saw_loading_model, "expected OASP task.queued reason=loading_model event");
+        let cid = output_ctx_id.expect("expected output_ctx_id from cold Qwen4 task");
+
+        // 6. ctx.pin on output_ctx_id protects Qwen4 replica from forced idle eviction until ctx.unpin!
+        let pin_res = call_inproc(
+            &state,
+            &alice,
+            json!({"jsonrpc": "2.0", "id": 14, "method": "ctx.pin", "params": {"ctx_id": cid, "ttl_ms": 60000}}),
+        )
+        .await;
+        assert_eq!(pin_res["result"]["ok"], true);
+        let ev_while_pinned = sched.run_maintenance_sweep(true).await;
+        assert!(ev_while_pinned.is_empty(), "pinned OASP ctx must block idle eviction");
+
+        let unpin_res = call_inproc(
+            &state,
+            &alice,
+            json!({"jsonrpc": "2.0", "id": 15, "method": "ctx.unpin", "params": {"ctx_id": cid}}),
+        )
+        .await;
+        assert_eq!(unpin_res["result"]["ok"], true);
+        let ev_after_unpin = sched.run_maintenance_sweep(true).await;
+        assert_eq!(ev_after_unpin.len(), 1, "unpinned replica should evict cleanly");
+
+        if let Some(h) = push_h {
+            h.abort();
+        }
+        agent_task.abort();
         worker.abort();
     }
 }
