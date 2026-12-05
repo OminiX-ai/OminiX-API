@@ -59,7 +59,56 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
 
     let now = chrono::Utc::now().timestamp();
     let mut data = Vec::new();
+    let mut seen_ids = std::collections::HashSet::<String>::new();
     let mut upstream_machine: Option<serde_json::Value> = None;
+
+    // ADR 0005 cluster-managed models (both resident/loaded and cold/load-on-demand).
+    if let Some(cluster) = &state.cluster {
+        let env_max_model_len = std::env::var("OMINIX_MAX_MODEL_LEN")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 0);
+        let env_max_output_tokens = std::env::var("OMINIX_MAX_OUTPUT_TOKENS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 0);
+        for adv in cluster.model_advertisements().await {
+            seen_ids.insert(adv.model_id.clone());
+            let mut obj = serde_json::json!({
+                "id": adv.model_id,
+                "name": adv.model_id,
+                "object": "model",
+                "created": now,
+                "owned_by": if adv.local_in_process { "local" } else { "ominix-cluster" },
+                "type": adv.modality,
+                "state": adv.state,
+                "replicas": adv.replicas,
+                "max_replicas": adv.max_replicas,
+                "pinned": adv.pinned,
+                "est_wired_gb": adv.est_wired_gb,
+                "tp_size": adv.tp_size,
+                "endpoints": adv.endpoints,
+            });
+            if adv.modality == "llm" || adv.modality == "vlm" {
+                let input_mods = if adv.modality == "vlm" {
+                    serde_json::json!(["text", "image"])
+                } else {
+                    serde_json::json!(["text"])
+                };
+                obj["input_modalities"] = input_mods;
+                obj["output_modalities"] = serde_json::json!(["text"]);
+                if let Some(mlen) = adv.max_model_len.or(env_max_model_len) {
+                    obj["context_window"] = serde_json::json!(mlen);
+                    obj["max_model_len"] = serde_json::json!(mlen);
+                    obj["context_length"] = serde_json::json!(mlen);
+                }
+                if let Some(mout) = adv.max_output_tokens.or(env_max_output_tokens) {
+                    obj["max_output_tokens"] = serde_json::json!(mout);
+                }
+            }
+            data.push(obj);
+        }
+    }
 
     if let Some(upstream) = &state.responses_upstream {
         if let Some(val) = upstream.get_models().await {
@@ -88,7 +137,17 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
                 });
             if let Some(items) = val.get("data").and_then(|v| v.as_array()) {
                 for item in items {
+                    if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                        if seen_ids.contains(id) {
+                            continue;
+                        }
+                        seen_ids.insert(id.to_string());
+                    }
                     let mut obj = item.clone();
+                    if let Some(map) = obj.as_object_mut() {
+                        map.entry("state")
+                            .or_insert_with(|| serde_json::json!("loaded"));
+                    }
                     enrich_upstream_model_entry(
                         &mut obj,
                         fallback_max_model_len,
@@ -228,6 +287,80 @@ pub async fn oasp_state(depot: &mut Depot, res: &mut Response) -> Result<(), Sta
         "upstream": state.responses_upstream.as_ref().map(|u| u.base_url()),
         "status": "ready"
     })));
+    Ok(())
+}
+
+/// GET /v1/cluster/state - Live ADR 0005 cluster node, model residency, and scheduler telemetry
+#[handler]
+pub async fn cluster_state(depot: &mut Depot, res: &mut Response) -> Result<(), StatusError> {
+    let state = get_state(depot)?;
+    match &state.cluster {
+        Some(cluster) => {
+            res.render(Json(cluster.cluster_state_json().await));
+        }
+        None => {
+            res.render(Json(serde_json::json!({
+                "enabled": false,
+                "mode": "disabled",
+                "nodes": [],
+                "models": [],
+                "message": "cluster scheduler not configured (set OMINIX_CLUSTER_CONFIG)"
+            })));
+        }
+    }
+    Ok(())
+}
+
+/// POST /v1/cluster/rebalance - Trigger ADR 0005 maintenance sweep, eviction, preload, scaling, or mode switch
+#[handler]
+pub async fn cluster_rebalance(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<(), StatusError> {
+    let state = get_state(depot)?;
+    let Some(cluster) = &state.cluster else {
+        crate::error::render_error(
+            res,
+            salvo::http::StatusCode::SERVICE_UNAVAILABLE,
+            "cluster scheduler not configured (set OMINIX_CLUSTER_CONFIG)",
+            "cluster_disabled",
+        );
+        return Ok(());
+    };
+
+    let raw = req
+        .payload_with_max_size(1024 * 1024)
+        .await
+        .map_err(|_| StatusError::bad_request())?;
+    let payload: crate::cluster::RebalanceRequest = if raw.is_empty() {
+        crate::cluster::RebalanceRequest::default()
+    } else {
+        serde_json::from_slice(raw).map_err(|e| {
+            tracing::warn!("Invalid /v1/cluster/rebalance JSON: {e}");
+            StatusError::bad_request()
+        })?
+    };
+
+    match cluster.rebalance(payload).await {
+        Ok(report) => {
+            let state_snap = cluster.cluster_state_json().await;
+            res.render(Json(serde_json::json!({
+                "ok": report.ok,
+                "mode": report.mode,
+                "action": report.action,
+                "evicted_replicas": report.evicted_replicas,
+                "started_replicas": report.started_replicas,
+                "notes": report.notes,
+                "cluster": state_snap,
+            })));
+        }
+        Err((code, msg)) => {
+            let sc = salvo::http::StatusCode::from_u16(code)
+                .unwrap_or(salvo::http::StatusCode::BAD_REQUEST);
+            crate::error::render_error(res, sc, &msg, "cluster_rebalance_error");
+        }
+    }
     Ok(())
 }
 

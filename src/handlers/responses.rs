@@ -56,6 +56,17 @@ pub struct ResponsesUpstream {
 }
 
 impl ResponsesUpstream {
+    /// Construct an upstream pointing directly to a specific cluster replica base URL,
+    /// reusing a shared pooled `reqwest::Client`.
+    pub fn with_client(client: reqwest::Client, base_url: String, token: Option<String>) -> Self {
+        Self {
+            client,
+            base_url: base_url.trim().trim_end_matches('/').to_string(),
+            token,
+            models: None,
+        }
+    }
+
     pub fn from_env() -> Option<Self> {
         let base_url = std::env::var("OMINIX_RESPONSES_UPSTREAM_URL")
             .ok()
@@ -636,6 +647,44 @@ pub(crate) fn should_use_upstream<'a>(
     }
 }
 
+/// If ADR 0005 cluster scheduling claims the model in `body`, acquire a `ReplicaLease`
+/// (transparently triggering lazy load + bounded pending queue wait + prefix-affinity selection).
+async fn try_acquire_cluster_for_responses(
+    state: &AppState,
+    body: &Value,
+) -> Option<Result<crate::cluster::ReplicaLease, crate::cluster::ClusterError>> {
+    let cluster = state.cluster.as_ref()?;
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+    if state
+        .sglang_router
+        .as_ref()
+        .is_some_and(|r| r.routes_model(model))
+    {
+        return None;
+    }
+    if !cluster.routes_model(model).await {
+        return None;
+    }
+    let prefix_key = crate::cluster::extract_prefix_key_from_responses(body);
+    let sched_class = body
+        .pointer("/x_ominix_schedule/class")
+        .and_then(Value::as_str)
+        .unwrap_or("interactive")
+        .to_string();
+    let priority = body
+        .pointer("/x_ominix_schedule/priority")
+        .and_then(Value::as_u64)
+        .map(|p| p.min(255) as u8)
+        .unwrap_or(220);
+    let opts = crate::cluster::AcquireOptions {
+        prefix_key,
+        preferred_replica_id: None,
+        schedule_class: sched_class,
+        priority,
+    };
+    Some(cluster.acquire_replica(model, opts, None).await)
+}
+
 /// POST /v1/responses — OpenAI Responses API (JSON and SSE streaming)
 #[handler]
 pub async fn responses_create(
@@ -653,6 +702,88 @@ pub async fn responses_create(
         })?;
 
     let is_streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+
+    // ADR 0005 multi-upstream cluster routing (lazy-load + prefix-affinity + least-loaded)
+    if let Some(lease_res) = try_acquire_cluster_for_responses(state, &body).await {
+        if let Err((code, msg)) = crate::handlers::files::prepare_deepseek_value(&mut body).await {
+            let sc = salvo::http::StatusCode::from_u16(code)
+                .unwrap_or(salvo::http::StatusCode::BAD_REQUEST);
+            crate::error::render_error(res, sc, &msg, "invalid_request_error");
+            return Ok(());
+        }
+        let lease = match lease_res {
+            Ok(l) => l,
+            Err(err) => {
+                let sc = salvo::http::StatusCode::from_u16(err.http_status())
+                    .unwrap_or(salvo::http::StatusCode::SERVICE_UNAVAILABLE);
+                crate::error::render_error(res, sc, &err.to_string(), err.error_code());
+                return Ok(());
+            }
+        };
+        let upstream = lease.responses_upstream();
+        if let Ok(hv) = lease.replica_id.parse() {
+            res.headers_mut().insert("x-ominix-replica-id", hv);
+        }
+        if let Ok(hv) = lease.node_id.parse() {
+            res.headers_mut().insert("x-ominix-node-id", hv);
+        }
+        let guard = InflightGuard::acquire(&state.active_responses);
+        if is_streaming {
+            match upstream.post_sse(&body).await {
+                Ok(up_resp) => {
+                    res.headers_mut().insert(
+                        salvo::http::header::CONTENT_TYPE,
+                        "text/event-stream; charset=utf-8".parse().unwrap(),
+                    );
+                    res.headers_mut().insert(
+                        salvo::http::header::CACHE_CONTROL,
+                        "no-cache".parse().unwrap(),
+                    );
+                    let mut up_stream = up_resp.bytes_stream();
+                    let stream = async_stream::stream! {
+                        let _guard = guard;
+                        let _lease = lease;
+                        while let Some(chunk) = up_stream.next().await {
+                            match chunk {
+                                Ok(bytes) => yield Ok::<Bytes, std::io::Error>(bytes),
+                                Err(e) => {
+                                    yield Err(std::io::Error::other(e.to_string()));
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    res.stream(stream);
+                }
+                Err((status, msg)) => {
+                    drop(guard);
+                    drop(lease);
+                    let sc = salvo::http::StatusCode::from_u16(status)
+                        .unwrap_or(salvo::http::StatusCode::BAD_GATEWAY);
+                    crate::error::render_error(res, sc, &msg, "upstream_error");
+                }
+            }
+            return Ok(());
+        } else {
+            let result = upstream.post_json(&body).await;
+            drop(guard);
+            drop(lease);
+            match result {
+                Ok((status, val)) => {
+                    let sc = salvo::http::StatusCode::from_u16(status)
+                        .unwrap_or(salvo::http::StatusCode::OK);
+                    res.status_code(sc);
+                    res.render(Json(val));
+                }
+                Err((status, msg)) => {
+                    let sc = salvo::http::StatusCode::from_u16(status)
+                        .unwrap_or(salvo::http::StatusCode::BAD_GATEWAY);
+                    crate::error::render_error(res, sc, &msg, "upstream_error");
+                }
+            }
+            return Ok(());
+        }
+    }
 
     // Optional passthrough to an OminiX DS4F cluster (`OMINIX_RESPONSES_UPSTREAM_URL`)
     if let Some(upstream) = should_use_upstream(state, &body) {
@@ -772,6 +903,16 @@ pub async fn responses_delete(
             "invalid_request_error",
         );
         return Ok(());
+    }
+
+    if let Some(cluster) = state.cluster.as_ref() {
+        for up in cluster.ready_upstreams().await {
+            if let Ok((200, val)) = up.delete_id(&id).await {
+                res.status_code(salvo::http::StatusCode::OK);
+                res.render(Json(val));
+                return Ok(());
+            }
+        }
     }
 
     if let Some(upstream) = state.responses_upstream.as_ref() {
@@ -935,6 +1076,41 @@ async fn handle_responses_websocket(mut ws: WebSocket, state: AppState) {
                 obj.remove("type");
                 obj.remove("stream_id");
             }
+            if let Some(lease_res) = try_acquire_cluster_for_responses(&st, &body).await {
+                match lease_res {
+                    Ok(lease) => {
+                        let _guard = InflightGuard::acquire(&st.active_responses);
+                        let upstream = lease.responses_upstream();
+                        if let Err((status, msg)) =
+                            forward_upstream_sse_to_ws(&upstream, body, stream_id.clone(), &tx)
+                                .await
+                        {
+                            let mut err = json!({
+                                "type": "error",
+                                "status": status,
+                                "error": {"message": msg}
+                            });
+                            if let Some(ref sid) = stream_id {
+                                err["stream_id"] = Value::String(sid.clone());
+                            }
+                            let _ = tx.send(err.to_string());
+                        }
+                        drop(lease);
+                    }
+                    Err(cerr) => {
+                        let mut err = json!({
+                            "type": "error",
+                            "status": cerr.http_status(),
+                            "error": {"message": cerr.to_string(), "code": cerr.error_code()}
+                        });
+                        if let Some(ref sid) = stream_id {
+                            err["stream_id"] = Value::String(sid.clone());
+                        }
+                        let _ = tx.send(err.to_string());
+                    }
+                }
+                return;
+            }
             if let Some(upstream) = should_use_upstream(&st, &body) {
                 let _guard = InflightGuard::acquire(&st.active_responses);
                 if let Err((status, msg)) =
@@ -981,6 +1157,15 @@ async fn handle_responses_websocket(mut ws: WebSocket, state: AppState) {
 
 /// Build an ADR 0002 `engine/state` telemetry snapshot from live `AppState`.
 async fn build_engine_state_params(state: &AppState) -> Value {
+    if let Some(cluster) = state.cluster.as_ref() {
+        let reps = cluster.oasp_replicas_json().await;
+        if !reps.is_empty() {
+            return json!({
+                "ts_ms": now_unix_ms(),
+                "replicas": reps,
+            });
+        }
+    }
     let active = state.active_responses.load(Ordering::Relaxed);
     let max_slots: usize = if state.responses_upstream.is_some() { 8 } else { 1 };
     let stored = state.response_store.read().await.len();
@@ -1187,6 +1372,78 @@ async fn handle_ominix_jsonrpc_ws(mut ws: WebSocket, state: AppState) {
                     if let Some(obj) = req_body.as_object_mut() {
                         obj.remove("stream_id");
                     }
+                    if let Some(lease_res) = try_acquire_cluster_for_responses(&st, &req_body).await {
+                        match lease_res {
+                            Ok(lease) => {
+                                let _guard = InflightGuard::acquire(&st.active_responses);
+                                let upstream = lease.responses_upstream();
+                                let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<String>();
+                                let tx_fwd = tx.clone();
+                                let sid_fwd = stream_id.clone();
+                                let forwarder = tokio::spawn(async move {
+                                    while let Some(raw) = ev_rx.recv().await {
+                                        if let Ok(ev) = serde_json::from_str::<Value>(&raw) {
+                                            let ev_type =
+                                                ev["type"].as_str().unwrap_or("").to_string();
+                                            if matches!(
+                                                ev_type.as_str(),
+                                                "response.output_text.delta"
+                                                    | "response.reasoning_text.delta"
+                                                    | "response.output_item.added"
+                                                    | "response.function_call_arguments.delta"
+                                            ) {
+                                                let mut notif_params = ev;
+                                                if let Some(ref sid) = sid_fwd {
+                                                    notif_params["stream_id"] =
+                                                        Value::String(sid.clone());
+                                                }
+                                                let notif = json!({
+                                                    "jsonrpc": "2.0",
+                                                    "method": ev_type,
+                                                    "params": notif_params,
+                                                });
+                                                let _ = tx_fwd.send(notif.to_string());
+                                            }
+                                        }
+                                    }
+                                });
+                                let res = forward_upstream_sse_to_ws(
+                                    &upstream,
+                                    req_body,
+                                    stream_id.clone(),
+                                    &ev_tx,
+                                )
+                                .await;
+                                drop(ev_tx);
+                                drop(lease);
+                                let _ = forwarder.await;
+                                match res {
+                                    Ok(Some(resp_obj)) => {
+                                        let reply = json!({"jsonrpc": "2.0", "id": req_id, "result": resp_obj});
+                                        let _ = tx.send(reply.to_string());
+                                    }
+                                    Ok(None) => {
+                                        let reply = json!({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "upstream stream ended without response.completed"}});
+                                        let _ = tx.send(reply.to_string());
+                                    }
+                                    Err((status, msg)) => {
+                                        let code = if status == 404 { -32010 } else { -32000 };
+                                        let reply = json!({"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": msg, "data": {"status": status}}});
+                                        let _ = tx.send(reply.to_string());
+                                    }
+                                }
+                            }
+                            Err(cerr) => {
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {"code": -32000, "message": cerr.to_string(), "data": {"status": cerr.http_status(), "error_code": cerr.error_code()}},
+                                });
+                                let _ = tx.send(reply.to_string());
+                            }
+                        }
+                        return;
+                    }
                     if let Some(upstream) = should_use_upstream(&st, &req_body) {
                         let _guard = InflightGuard::acquire(&st.active_responses);
                         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<String>();
@@ -1333,6 +1590,7 @@ mod tests {
             responses_upstream: None,
             active_responses: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             oasp_runtime: Arc::new(crate::handlers::oasp::OaspRuntime::default()),
+            cluster: None,
         }
     }
 

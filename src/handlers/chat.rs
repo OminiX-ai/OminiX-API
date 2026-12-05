@@ -31,6 +31,165 @@ pub async fn chat_completions(
         })?;
     let raw_bytes = raw_payload.to_vec();
 
+    // ADR 0005 multi-upstream cluster routing (supports lazy-loading cold models,
+    // bounded pending admission queue, prefix-affinity + least-loaded replica selection).
+    if let Some(cluster) = state.cluster.as_ref() {
+        let parsed_val = serde_json::from_slice::<serde_json::Value>(&raw_bytes).ok();
+        let model_name = parsed_val
+            .as_ref()
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
+            .unwrap_or_default();
+        let claimed_by_sglang = state
+            .sglang_router
+            .as_ref()
+            .is_some_and(|r| r.routes_model(&model_name));
+        if !claimed_by_sglang && cluster.routes_model(&model_name).await {
+            let prefix_key = parsed_val
+                .as_ref()
+                .and_then(crate::cluster::extract_prefix_key_from_chat);
+            let opts = crate::cluster::AcquireOptions {
+                prefix_key,
+                preferred_replica_id: None,
+                schedule_class: "interactive".to_string(),
+                priority: 220,
+            };
+            let lease = match cluster.acquire_replica(&model_name, opts, None).await {
+                Ok(l) => l,
+                Err(err) => {
+                    let sc = salvo::http::StatusCode::from_u16(err.http_status())
+                        .unwrap_or(salvo::http::StatusCode::SERVICE_UNAVAILABLE);
+                    crate::error::render_error(res, sc, &err.to_string(), err.error_code());
+                    return Ok(());
+                }
+            };
+
+            let prepared_bytes =
+                match crate::handlers::files::prepare_deepseek_chat_bytes(raw_bytes).await {
+                    Ok(b) => b,
+                    Err((code, msg)) => {
+                        let sc = salvo::http::StatusCode::from_u16(code)
+                            .unwrap_or(salvo::http::StatusCode::BAD_REQUEST);
+                        crate::error::render_error(res, sc, &msg, "invalid_request_error");
+                        return Ok(());
+                    }
+                };
+            let accept_hdr = req
+                .headers()
+                .get(salvo::http::header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
+            match lease
+                .post_chat_completions(prepared_bytes, accept_hdr.as_deref())
+                .await
+            {
+                Ok(upstream_resp) => {
+                    let status = salvo::http::StatusCode::from_u16(upstream_resp.status().as_u16())
+                        .unwrap_or(salvo::http::StatusCode::OK);
+                    res.status_code(status);
+                    let ct_string = upstream_resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    if let Some(ref ct_str) = ct_string {
+                        if let Ok(hv) = ct_str.parse() {
+                            res.headers_mut()
+                                .insert(salvo::http::header::CONTENT_TYPE, hv);
+                        }
+                    }
+                    if let Ok(hv) = lease.replica_id.parse() {
+                        res.headers_mut().insert("x-ominix-replica-id", hv);
+                    }
+                    if let Ok(hv) = lease.node_id.parse() {
+                        res.headers_mut().insert("x-ominix-node-id", hv);
+                    }
+                    let is_json = ct_string
+                        .as_deref()
+                        .is_some_and(|s| s.contains("application/json"));
+                    if is_json {
+                        match upstream_resp.bytes().await {
+                            Ok(body_bytes) => {
+                                if let Ok(mut val) =
+                                    serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                                {
+                                    crate::handlers::files::enrich_deepseek_usage(&mut val);
+                                    res.render(Json(val));
+                                } else {
+                                    let _ = res.write_body(body_bytes);
+                                }
+                            }
+                            Err(err) => {
+                                crate::error::render_error(
+                                    res,
+                                    salvo::http::StatusCode::BAD_GATEWAY,
+                                    &format!("cluster upstream response read error: {err}"),
+                                    "upstream_error",
+                                );
+                            }
+                        }
+                    } else {
+                        res.headers_mut().insert(
+                            salvo::http::header::CACHE_CONTROL,
+                            "no-cache".parse().unwrap(),
+                        );
+                        let mut byte_stream = upstream_resp.bytes_stream();
+                        let body_stream = async_stream::stream! {
+                            // Hold lease for the entire stream lifetime so active_slots stays accurate.
+                            let _lease = lease;
+                            let mut pending = String::new();
+                            while let Some(item) = byte_stream.next().await {
+                                match item {
+                                    Ok(chunk) => {
+                                        let text = String::from_utf8_lossy(&chunk);
+                                        if pending.is_empty() && !text.contains("\"prompt_tokens\"") {
+                                            yield Ok::<Bytes, std::io::Error>(chunk);
+                                            continue;
+                                        }
+                                        pending.push_str(&text);
+                                        let mut out = String::new();
+                                        while let Some(nl) = pending.find('\n') {
+                                            let line = pending[..nl].trim_end_matches('\r');
+                                            if let Some(rewritten) = crate::handlers::files::enrich_deepseek_sse_line(line) {
+                                                out.push_str(&rewritten);
+                                                out.push('\n');
+                                            } else {
+                                                out.push_str(&pending[..=nl]);
+                                            }
+                                            pending.drain(..=nl);
+                                        }
+                                        if !out.is_empty() {
+                                            yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!("cluster upstream chat stream error: {err}");
+                                        yield Err(std::io::Error::other(err.to_string()));
+                                        break;
+                                    }
+                                }
+                            }
+                            if !pending.is_empty() {
+                                let line = pending.trim_end_matches('\r');
+                                if let Some(rewritten) = crate::handlers::files::enrich_deepseek_sse_line(line) {
+                                    yield Ok::<Bytes, std::io::Error>(Bytes::from(rewritten));
+                                } else {
+                                    yield Ok::<Bytes, std::io::Error>(Bytes::from(pending));
+                                }
+                            }
+                        };
+                        res.stream(body_stream);
+                    }
+                }
+                Err((code, msg)) => {
+                    let status = salvo::http::StatusCode::from_u16(code)
+                        .unwrap_or(salvo::http::StatusCode::BAD_GATEWAY);
+                    crate::error::render_error(res, status, &msg, "upstream_error");
+                }
+            }
+            return Ok(());
+        }
+    }
+
     // If an upstream OASP/DS4F cluster backend is configured (OMINIX_RESPONSES_UPSTREAM_URL)
     // and no explicit SGLang route claims this model, proxy raw JSON + SSE stream losslessly
     // so reasoning_content, tool_calls, max_tokens, and usage pass through byte-for-byte.
