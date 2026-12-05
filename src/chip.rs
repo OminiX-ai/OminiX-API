@@ -116,12 +116,14 @@ impl AscendHardware {
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(0);
                 let bus_id = cols[1].split_whitespace().next().unwrap_or("").to_string();
-                let tokens: Vec<&str> = cols[2].split_whitespace().collect();
+                // Extract the last "<used>/<total>" pair (HBM-Usage(MB)); handle both
+                // "3202 / 65536" and 5-digit "59370/ 65536" formatting from npu-smi.
+                let normalized = cols[2].replace('/', " / ");
+                let tokens: Vec<&str> = normalized.split_whitespace().collect();
                 let aicore_pct = tokens
                     .first()
                     .and_then(|s| s.parse::<u32>().ok())
                     .unwrap_or(0);
-                // Extract the last "<used> / <total>" pair (HBM-Usage(MB)).
                 let slash_indices: Vec<usize> = tokens
                     .iter()
                     .enumerate()
@@ -311,7 +313,7 @@ mod tests {
 | 0                         | 0000:C1:00.0  | 12          0    / 0          3202 / 65536         |
 +===========================+===============+====================================================+
 | 1     910B1               | OK            | 91.9        32                0    / 0             |
-| 0                         | 0000:01:00.0  | 5           0    / 0          4096 / 65536         |
+| 0                         | 0000:01:00.0  | 5           0    / 0          59370/ 65536         |
 +===========================+===============+====================================================+
 | NPU     Chip              | Process id    | Process name             | Process memory(MB)      |
 +===========================+===============+====================================================+
@@ -323,9 +325,9 @@ mod tests {
         assert_eq!(hw.card_count, 2);
         assert_eq!(hw.healthy_cards, 2);
         assert_eq!(hw.total_hbm_mb, 131072);
-        assert_eq!(hw.used_hbm_mb, 7298);
+        assert_eq!(hw.used_hbm_mb, 62572);
         assert_eq!(hw.cards[0].bus_id, "0000:C1:00.0");
         assert_eq!(hw.cards[0].aicore_pct, 12);
-        assert_eq!(hw.cards[1].hbm_used_mb, 4096);
+        assert_eq!(hw.cards[1].hbm_used_mb, 59370);
     }
 }
