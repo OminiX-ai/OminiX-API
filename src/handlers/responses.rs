@@ -644,8 +644,8 @@ pub async fn responses_create(
     res: &mut Response,
 ) -> Result<(), StatusError> {
     let state = get_state(depot)?;
-    let body: Value = req
-        .parse_json_with_max_size(20 * 1024 * 1024)
+    let mut body: Value = req
+        .parse_json_with_max_size(128 * 1024 * 1024)
         .await
         .map_err(|e| {
             tracing::error!("Failed to parse /v1/responses body: {}", e);
@@ -656,6 +656,12 @@ pub async fn responses_create(
 
     // Optional passthrough to an OminiX DS4F cluster (`OMINIX_RESPONSES_UPSTREAM_URL`)
     if let Some(upstream) = should_use_upstream(state, &body) {
+        if let Err((code, msg)) = crate::handlers::files::prepare_deepseek_value(&mut body).await {
+            let sc = salvo::http::StatusCode::from_u16(code)
+                .unwrap_or(salvo::http::StatusCode::BAD_REQUEST);
+            crate::error::render_error(res, sc, &msg, "invalid_request_error");
+            return Ok(());
+        }
         let guard = InflightGuard::acquire(&state.active_responses);
         if is_streaming {
             match upstream.post_sse(&body).await {
@@ -804,6 +810,7 @@ async fn forward_upstream_sse_to_ws(
     stream_id: Option<String>,
     out_tx: &mpsc::UnboundedSender<String>,
 ) -> Result<Option<Value>, (u16, String)> {
+    crate::handlers::files::prepare_deepseek_value(&mut body).await?;
     body["stream"] = json!(true);
     let up_resp = upstream.post_sse(&body).await?;
     let mut stream = up_resp.bytes_stream();

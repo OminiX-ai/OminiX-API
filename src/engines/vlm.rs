@@ -31,11 +31,17 @@ enum VlmBackend {
 
 /// VLM inference engine
 pub struct VlmEngine {
+    context_length: Option<u64>,
     backend: VlmBackend,
     tokenizer: Tokenizer,
 }
 
 impl VlmEngine {
+    /// Model context length parsed from `<model_dir>/config.json`, if declared.
+    pub fn context_length(&self) -> Option<u64> {
+        self.context_length
+    }
+
     /// Load a VLM model from a path or model ID.
     pub fn new(model_path: &str) -> Result<Self> {
         tracing::info!("Loading VLM model: {}", model_path);
@@ -46,10 +52,13 @@ impl VlmEngine {
         let config_content = std::fs::read_to_string(model_dir.join("config.json"))
             .unwrap_or_default();
 
-        let model_type = {
-            let v: serde_json::Value = serde_json::from_str(&config_content).unwrap_or_default();
-            v["model_type"].as_str().unwrap_or("unknown").to_string()
-        };
+        let config_json: serde_json::Value =
+            serde_json::from_str(&config_content).unwrap_or_default();
+        let model_type = config_json["model_type"]
+            .as_str()
+            .unwrap_or("unknown")
+            .to_string();
+        let context_length = crate::utils::parse_context_length_from_config(&config_json);
 
         let tokenizer_path = model_dir.join("tokenizer.json");
         if !tokenizer_path.exists() {
@@ -73,6 +82,7 @@ impl VlmEngine {
             let tokenizer = Tokenizer::from_file(&tokenizer_path)
                 .map_err(|e| eyre::eyre!("Failed to load tokenizer: {}", e))?;
             Ok(Self {
+                context_length,
                 backend: VlmBackend::Qwen3VL { model, tokenizer_bytes },
                 tokenizer,
             })
@@ -99,6 +109,7 @@ impl VlmEngine {
                 .map_err(|e| eyre::eyre!("Failed to load tokenizer: {}", e))?;
             tracing::info!("Moxin-7B VLM loaded successfully (Moxin-7B LLM + DINOv2+SigLIP vision)");
             Ok(Self {
+                context_length,
                 backend: VlmBackend::Moxin { model },
                 tokenizer,
             })

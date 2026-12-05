@@ -86,6 +86,42 @@ pub fn build_router(state: AppState) -> Router {
         .push(Router::with_path("health").get(handlers::health::health))
         .push(Router::with_path("readyz").get(handlers::health::readiness))
         .push(Router::with_path("version").get(handlers::version::get_version))
+        // Root-level DeepSeek API routes (official base_url = https://api.deepseek.com without /v1)
+        .push(
+            Router::new()
+                .hoop(bearer_auth_hoop)
+                .push(Router::with_path("models").get(handlers::health::list_models))
+                .push(Router::with_path("chat/completions").post(handlers::chat::chat_completions))
+                .push(
+                    Router::with_path("responses")
+                        .push(
+                            Router::new()
+                                .post(handlers::responses::responses_create)
+                                .get(handlers::responses::responses_ws),
+                        )
+                        .push(
+                            Router::with_path("{id}")
+                                .delete(handlers::responses::responses_delete),
+                        ),
+                )
+                .push(
+                    Router::with_path("files")
+                        .push(
+                            Router::new()
+                                .post(handlers::files::upload_file)
+                                .get(handlers::files::list_files),
+                        )
+                        .push(
+                            Router::with_path("{id}")
+                                .get(handlers::files::get_file)
+                                .delete(handlers::files::delete_file)
+                                .push(
+                                    Router::with_path("content")
+                                        .get(handlers::files::get_file_content),
+                                ),
+                        ),
+                ),
+        )
         .push(
             Router::with_path("v1")
                 .hoop(bearer_auth_hoop)
@@ -120,6 +156,23 @@ pub fn build_router(state: AppState) -> Router {
                         .push(
                             Router::with_path("{id}")
                                 .delete(handlers::responses::responses_delete),
+                        ),
+                )
+                .push(
+                    Router::with_path("files")
+                        .push(
+                            Router::new()
+                                .post(handlers::files::upload_file)
+                                .get(handlers::files::list_files),
+                        )
+                        .push(
+                            Router::with_path("{id}")
+                                .get(handlers::files::get_file)
+                                .delete(handlers::files::delete_file)
+                                .push(
+                                    Router::with_path("content")
+                                        .get(handlers::files::get_file_content),
+                                ),
                         ),
                 )
                 .push(Router::with_path("oasp/ws").get(handlers::oasp::oasp_ws))

@@ -133,3 +133,111 @@ pub fn is_safe_path(path: &str) -> bool {
     }
     true
 }
+
+/// Extract context length (`max_position_embeddings`, `max_seq_len`, `n_positions`, or
+/// `rope_scaling.original_max_position_embeddings * factor`) from a parsed HuggingFace `config.json`.
+///
+/// Checks top-level fields as well as nested `text_config`, `llm_config`, and `language_config`
+/// blocks used by multimodal checkpoints. Returns `None` when not specified rather than inventing
+/// a hardcoded fallback.
+pub fn parse_context_length_from_config(cfg: &serde_json::Value) -> Option<u64> {
+    let candidates = [
+        cfg,
+        &cfg["text_config"],
+        &cfg["llm_config"],
+        &cfg["language_config"],
+    ];
+    for c in candidates {
+        for key in ["max_position_embeddings", "max_seq_len", "n_positions"] {
+            if let Some(n) = c.get(key).and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+                return Some(n);
+            }
+        }
+        if let Some(rs) = c.get("rope_scaling") {
+            let orig = rs
+                .get("original_max_position_embeddings")
+                .and_then(|v| v.as_f64());
+            let factor = rs.get("factor").and_then(|v| v.as_f64());
+            if let (Some(o), Some(f)) = (orig, factor) {
+                let scaled = (o * f).round();
+                if scaled > 0.0 && scaled.is_finite() {
+                    return Some(scaled as u64);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Read the model's context length directly from `<model_dir>/config.json`.
+pub fn read_context_length_from_dir(model_dir: &std::path::Path) -> Option<u64> {
+    let raw = std::fs::read_to_string(model_dir.join("config.json")).ok()?;
+    let cfg: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    parse_context_length_from_config(&cfg)
+}
+
+/// Read optional `max_output_tokens` from `<model_dir>/generation_config.json` or `config.json`.
+pub fn read_max_output_tokens_from_dir(model_dir: &std::path::Path) -> Option<u64> {
+    if let Ok(raw) = std::fs::read_to_string(model_dir.join("generation_config.json")) {
+        if let Ok(g) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(n) = g
+                .get("max_new_tokens")
+                .or_else(|| g.get("max_length"))
+                .and_then(|v| v.as_u64())
+                .filter(|&n| n > 0)
+            {
+                return Some(n);
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string(model_dir.join("config.json")) {
+        if let Ok(c) = serde_json::from_str::<serde_json::Value>(&raw) {
+            for sub in [&c, &c["text_config"]] {
+                if let Some(n) = sub
+                    .get("max_output_tokens")
+                    .and_then(|v| v.as_u64())
+                    .filter(|&n| n > 0)
+                {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod context_len_tests {
+    use super::*;
+
+    #[test]
+    fn parses_top_level_nested_and_rope_scaling_configs() {
+        assert_eq!(
+            parse_context_length_from_config(&serde_json::json!({
+                "max_position_embeddings": 131072
+            })),
+            Some(131_072)
+        );
+        assert_eq!(
+            parse_context_length_from_config(&serde_json::json!({
+                "model_type": "deepseek_v41",
+                "text_config": {
+                    "max_position_embeddings": 1048576
+                }
+            })),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            parse_context_length_from_config(&serde_json::json!({
+                "text_config": {
+                    "rope_scaling": {
+                        "original_max_position_embeddings": 65536,
+                        "factor": 16
+                    }
+                }
+            })),
+            Some(1_048_576)
+        );
+        assert_eq!(parse_context_length_from_config(&serde_json::json!({})), None);
+    }
+}

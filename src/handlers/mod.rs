@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod chat;
 pub mod download;
+pub mod files;
 pub mod health;
 pub mod helpers;
 pub mod image;

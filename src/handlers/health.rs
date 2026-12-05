@@ -64,32 +64,36 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
     if let Some(upstream) = &state.responses_upstream {
         if let Some(val) = upstream.get_models().await {
             upstream_machine = val.get("machine").cloned();
-            let max_model_len = std::env::var("OMINIX_MAX_MODEL_LEN")
+            let upstream_model_dir = std::env::var("OMINIX_UPSTREAM_MODEL_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| std::path::PathBuf::from(crate::utils::expand_tilde(s.trim())));
+            let fallback_max_model_len = std::env::var("OMINIX_MAX_MODEL_LEN")
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(262_144);
-            let max_output_tokens = std::env::var("OMINIX_MAX_OUTPUT_TOKENS")
+                .filter(|&n| n > 0)
+                .or_else(|| {
+                    upstream_model_dir
+                        .as_deref()
+                        .and_then(crate::utils::read_context_length_from_dir)
+                });
+            let fallback_max_output_tokens = std::env::var("OMINIX_MAX_OUTPUT_TOKENS")
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(131_072);
+                .filter(|&n| n > 0)
+                .or_else(|| {
+                    upstream_model_dir
+                        .as_deref()
+                        .and_then(crate::utils::read_max_output_tokens_from_dir)
+                });
             if let Some(items) = val.get("data").and_then(|v| v.as_array()) {
                 for item in items {
                     let mut obj = item.clone();
-                    if let Some(map) = obj.as_object_mut() {
-                        map.entry("max_model_len")
-                            .or_insert_with(|| serde_json::json!(max_model_len));
-                        map.entry("context_length")
-                            .or_insert_with(|| serde_json::json!(max_model_len));
-                        map.entry("max_output_tokens")
-                            .or_insert_with(|| serde_json::json!(max_output_tokens));
-                        map.entry("endpoints").or_insert_with(|| {
-                            serde_json::json!([
-                                "/v1/chat/completions",
-                                "/v1/responses",
-                                "/v1/oasp/ws"
-                            ])
-                        });
-                    }
+                    enrich_upstream_model_entry(
+                        &mut obj,
+                        fallback_max_model_len,
+                        fallback_max_output_tokens,
+                    );
                     data.push(obj);
                 }
             }
@@ -115,11 +119,25 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
             .as_ref()
             .is_some_and(|router| router.routes_model(id));
         if !routed_remotely {
-            data.push(serde_json::json!({
-                "id": id, "object": "model", "created": now,
-                "owned_by": "local", "type": "llm",
+            let mut entry = serde_json::json!({
+                "id": id,
+                "name": id,
+                "object": "model",
+                "created": now,
+                "owned_by": "local",
+                "type": "llm",
+                "input_modalities": ["text"],
+                "output_modalities": ["text"],
                 "endpoints": ["/v1/chat/completions"]
-            }));
+            });
+            if let Some(ctx) = status.llm_context_length {
+                if let Some(map) = entry.as_object_mut() {
+                    map.insert("context_window".into(), serde_json::json!(ctx));
+                    map.insert("max_model_len".into(), serde_json::json!(ctx));
+                    map.insert("context_length".into(), serde_json::json!(ctx));
+                }
+            }
+            data.push(entry);
         }
     }
     if let Some(ref id) = status.asr {
@@ -163,11 +181,25 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
         }));
     }
     if let Some(ref id) = status.vlm {
-        data.push(serde_json::json!({
-            "id": id, "object": "model", "created": now,
-            "owned_by": "local", "type": "vlm",
-            "endpoints": ["/v1/vlm/completions"]
-        }));
+        let mut entry = serde_json::json!({
+            "id": id,
+            "name": id,
+            "object": "model",
+            "created": now,
+            "owned_by": "local",
+            "type": "vlm",
+            "input_modalities": ["text", "image"],
+            "output_modalities": ["text"],
+            "endpoints": ["/v1/vlm/completions", "/v1/chat/completions"]
+        });
+        if let Some(ctx) = status.vlm_context_length {
+            if let Some(map) = entry.as_object_mut() {
+                map.insert("context_window".into(), serde_json::json!(ctx));
+                map.insert("max_model_len".into(), serde_json::json!(ctx));
+                map.insert("context_length".into(), serde_json::json!(ctx));
+            }
+        }
+        data.push(entry);
     }
 
     let mut payload = serde_json::json!({
@@ -288,4 +320,107 @@ pub async fn model_status(depot: &mut Depot, res: &mut Response) -> Result<(), S
         "sglang_cuda": sglang_cuda
     })));
     Ok(())
+}
+
+fn enrich_upstream_model_entry(
+    obj: &mut serde_json::Value,
+    fallback_max_model_len: Option<u64>,
+    fallback_max_output_tokens: Option<u64>,
+) {
+    if let Some(map) = obj.as_object_mut() {
+        // Official DeepSeek `GET /models` fields: id, object, owned_by, name,
+        // context_window, max_output_tokens, input_modalities, output_modalities.
+        if let Some(id_val) = map.get("id").cloned() {
+            map.entry("name").or_insert(id_val);
+        }
+        let existing_ctx = map
+            .get("context_window")
+            .or_else(|| map.get("max_model_len"))
+            .or_else(|| map.get("context_length"))
+            .and_then(|v| v.as_u64())
+            .filter(|&n| n > 0);
+        if let Some(ctx) = existing_ctx.or(fallback_max_model_len) {
+            map.entry("context_window")
+                .or_insert_with(|| serde_json::json!(ctx));
+            map.entry("max_model_len")
+                .or_insert_with(|| serde_json::json!(ctx));
+            map.entry("context_length")
+                .or_insert_with(|| serde_json::json!(ctx));
+        }
+        if let Some(out) = fallback_max_output_tokens {
+            map.entry("max_output_tokens")
+                .or_insert_with(|| serde_json::json!(out));
+        }
+        let supports_vision = map
+            .get("vision")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || map
+                .get("input_modalities")
+                .and_then(|v| v.as_array())
+                .is_some_and(|arr| arr.iter().any(|m| m.as_str() == Some("image")));
+        map.entry("input_modalities").or_insert_with(|| {
+            if supports_vision {
+                serde_json::json!(["text", "image"])
+            } else {
+                serde_json::json!(["text"])
+            }
+        });
+        map.entry("output_modalities")
+            .or_insert_with(|| serde_json::json!(["text"]));
+        map.entry("endpoints").or_insert_with(|| {
+            serde_json::json!([
+                "/v1/chat/completions",
+                "/v1/responses",
+                "/v1/files",
+                "/v1/oasp/ws"
+            ])
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_model_entry_does_not_fabricate_hardcoded_context_window() {
+        let mut obj = serde_json::json!({ "id": "test-model", "loaded": true });
+        enrich_upstream_model_entry(&mut obj, None, None);
+        assert!(obj.get("context_window").is_none());
+        assert!(obj.get("max_model_len").is_none());
+        assert!(obj.get("context_length").is_none());
+        assert!(obj.get("max_output_tokens").is_none());
+        assert_eq!(obj["name"], "test-model");
+        assert_eq!(obj["input_modalities"], serde_json::json!(["text"]));
+        assert_eq!(obj["output_modalities"], serde_json::json!(["text"]));
+    }
+
+    #[test]
+    fn upstream_model_entry_preserves_upstream_value_over_fallback() {
+        let mut obj = serde_json::json!({
+            "id": "deepseek",
+            "vision": true,
+            "max_model_len": 1_048_576,
+            "max_output_tokens": 131_072
+        });
+        enrich_upstream_model_entry(&mut obj, Some(65_536), Some(8_192));
+        assert_eq!(obj["name"], "deepseek");
+        assert_eq!(obj["context_window"], 1_048_576);
+        assert_eq!(obj["max_model_len"], 1_048_576);
+        assert_eq!(obj["context_length"], 1_048_576);
+        assert_eq!(obj["max_output_tokens"], 131_072);
+        assert_eq!(obj["input_modalities"], serde_json::json!(["text", "image"]));
+        assert_eq!(obj["output_modalities"], serde_json::json!(["text"]));
+    }
+
+    #[test]
+    fn upstream_model_entry_uses_config_fallback_when_upstream_omits() {
+        let mut obj = serde_json::json!({ "id": "legacy-dsv41", "loaded": true });
+        enrich_upstream_model_entry(&mut obj, Some(1_048_576), None);
+        assert_eq!(obj["context_window"], 1_048_576);
+        assert_eq!(obj["max_model_len"], 1_048_576);
+        assert_eq!(obj["context_length"], 1_048_576);
+        assert!(obj.get("max_output_tokens").is_none());
+    }
 }
