@@ -59,6 +59,7 @@ pub async fn chat_completions(
             let opts = crate::cluster::AcquireOptions {
                 prefix_key,
                 preferred_replica_id: None,
+                strict_replica_pin: false,
                 schedule_class: "interactive".to_string(),
                 priority: 220,
             };

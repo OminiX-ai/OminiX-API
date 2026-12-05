@@ -52,6 +52,9 @@ const DEFERRABLE_PRIORITY_THRESHOLD: u8 = 110;
 pub struct AcquireOptions {
     pub prefix_key: Option<String>,
     pub preferred_replica_id: Option<String>,
+    /// When true, `preferred_replica_id` MUST be selected even under load skew
+    /// (required for stateful OASP/Responses `previous_response_id` continuations).
+    pub strict_replica_pin: bool,
     pub schedule_class: String,
     pub priority: u8,
 }
@@ -61,6 +64,7 @@ impl Default for AcquireOptions {
         Self {
             prefix_key: None,
             preferred_replica_id: None,
+            strict_replica_pin: false,
             schedule_class: "interactive".to_string(),
             priority: 220,
         }
@@ -1499,10 +1503,11 @@ impl ClusterScheduler {
             .collect();
         views.sort_by(|a, b| a.replica_id.cmp(&b.replica_id));
 
-        let selected = select_replica(
+        let selected = crate::cluster::router::select_replica_with_pin(
             &views,
             opts.prefix_key.as_deref(),
             opts.preferred_replica_id.as_deref(),
+            opts.strict_replica_pin,
         )?;
 
         let now = now_ms();

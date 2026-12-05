@@ -684,6 +684,7 @@ async fn try_acquire_cluster_for_responses(
     let opts = crate::cluster::AcquireOptions {
         prefix_key,
         preferred_replica_id: None,
+        strict_replica_pin: false,
         schedule_class: sched_class,
         priority,
     };

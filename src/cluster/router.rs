@@ -50,13 +50,25 @@ fn hrw_score(prefix_hash: u64, replica_id: &str) -> u64 {
 const MAX_AFFINITY_LOAD_SKEW: usize = 2;
 
 /// Select a ready replica using:
-/// 1. Explicit `preferred_replica_id` (e.g., OASP `ctx_id` owner replica) if within load headroom,
-/// 2. Rendezvous (HRW) sticky prefix affinity from `prefix_key` if within load headroom,
-/// 3. Least-loaded overflow replica (`min(load_ratio, active_slots, replica_id)`).
+/// 1. Explicit `preferred_replica_id` (e.g., OASP `ctx_id` owner replica): strictly honored
+///    regardless of load skew when `strict_preferred` is true (required for stateful
+///    `previous_response_id` continuations), otherwise honored if within load headroom,
+/// 2. Live `/v1/oasp/kv/directory`-verified warm KV replica if within load headroom,
+/// 3. Rendezvous (HRW) sticky prefix affinity from `prefix_key` if within load headroom,
+/// 4. Least-loaded overflow replica (`min(load_ratio, active_slots, replica_id)`).
 pub fn select_replica(
     candidates: &[ReplicaRouteView],
     prefix_key: Option<&str>,
     preferred_replica_id: Option<&str>,
+) -> Option<ReplicaSelection> {
+    select_replica_with_pin(candidates, prefix_key, preferred_replica_id, false)
+}
+
+pub fn select_replica_with_pin(
+    candidates: &[ReplicaRouteView],
+    prefix_key: Option<&str>,
+    preferred_replica_id: Option<&str>,
+    strict_preferred: bool,
 ) -> Option<ReplicaSelection> {
     if candidates.is_empty() {
         return None;
@@ -83,14 +95,14 @@ pub fn select_replica(
         c.active_slots < cap && c.active_slots <= min_active.saturating_add(MAX_AFFINITY_LOAD_SKEW)
     };
 
-    // 1. Explicit sticky replica (e.g., OASP context owner)
+    // 1. Explicit sticky replica (e.g., OASP context owner carrying stateful `previous_response_id`)
     if let Some(pref) = preferred_replica_id.filter(|s| !s.is_empty()) {
         if let Some((idx, c)) = candidates
             .iter()
             .enumerate()
             .find(|(_, c)| c.replica_id == pref)
         {
-            if within_headroom(c) {
+            if strict_preferred || within_headroom(c) {
                 return Some(ReplicaSelection {
                     index: idx,
                     replica_id: c.replica_id.clone(),
@@ -332,6 +344,17 @@ mod tests {
         let overflow = select_replica(&skewed, Some("system:You are a coder.\nuser:Fix bug"), None).unwrap();
         assert_ne!(overflow.replica_id, sel1.replica_id);
         assert!(!overflow.affinity_hit);
+
+        // Stateful OASP `previous_response_id` strict pin NEVER overflows onto another replica.
+        let strict = select_replica_with_pin(
+            &skewed,
+            Some("system:You are a coder.\nuser:Fix bug"),
+            Some(&sel1.replica_id),
+            true,
+        )
+        .unwrap();
+        assert_eq!(strict.replica_id, sel1.replica_id);
+        assert!(strict.affinity_hit);
     }
 
     #[test]

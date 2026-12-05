@@ -1599,6 +1599,7 @@ async fn handle_ctx_fork(
             let opts = AcquireOptions {
                 prefix_key,
                 preferred_replica_id: parent_rec.as_ref().map(|p| p.replica_id.clone()),
+                strict_replica_pin: body.get("previous_response_id").is_some(),
                 schedule_class: "interactive".to_string(),
                 priority: 220,
             };
@@ -2177,6 +2178,7 @@ async fn handle_task_submit(
                 let opts = AcquireOptions {
                     prefix_key,
                     preferred_replica_id: preferred_replica_exec,
+                    strict_replica_pin: body.get("previous_response_id").is_some(),
                     schedule_class: class.clone(),
                     priority,
                 };
