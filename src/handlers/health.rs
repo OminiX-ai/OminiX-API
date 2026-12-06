@@ -97,12 +97,13 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
                 };
                 obj["input_modalities"] = input_mods;
                 obj["output_modalities"] = serde_json::json!(["text"]);
-                if let Some(mlen) = adv.max_model_len.or(env_max_model_len) {
+                let mlen = adv.max_model_len.or(env_max_model_len);
+                if let Some(mlen) = mlen {
                     obj["context_window"] = serde_json::json!(mlen);
                     obj["max_model_len"] = serde_json::json!(mlen);
                     obj["context_length"] = serde_json::json!(mlen);
                 }
-                if let Some(mout) = adv.max_output_tokens.or(env_max_output_tokens) {
+                if let Some(mout) = adv.max_output_tokens.or(env_max_output_tokens).or(mlen) {
                     obj["max_output_tokens"] = serde_json::json!(mout);
                 }
             }
