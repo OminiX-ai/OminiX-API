@@ -44,12 +44,23 @@ pub async fn readiness(depot: &mut Depot, res: &mut Response) -> Result<(), Stat
         None => serde_json::json!({"configured": false}),
     };
 
+    let ds4f_mlx_status = match &state.responses_upstream {
+        Some(up) => serde_json::json!({
+            "configured": true,
+            "backend": "ominix-ds4f-mlx",
+            "url": up.base_url(),
+        }),
+        None => serde_json::json!({"configured": false}),
+    };
+
     if !ready {
         res.status_code(salvo::http::StatusCode::SERVICE_UNAVAILABLE);
     }
     res.render(Json(serde_json::json!({
         "status": if ready { "ready" } else { "not_ready" },
+        "ascend": ascend_status,
         "ascend_vllm": ascend_status,
+        "ds4f_mlx": ds4f_mlx_status,
         "sglang_cuda": sglang_status
     })));
     Ok(())
@@ -74,16 +85,28 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
     let now = chrono::Utc::now().timestamp();
     let mut data = Vec::new();
     let mut upstream_machine: Option<serde_json::Value> = None;
+    let mut backends_meta = serde_json::Map::new();
 
     if let Some(cluster) = &state.ascend_cluster {
         let (ascend_models, machine) = cluster.models_and_machine().await;
         data.extend(ascend_models);
+        let key = machine
+            .get("backend")
+            .and_then(|v| v.as_str())
+            .unwrap_or(cluster.backend_str())
+            .to_string();
+        backends_meta.insert(key, machine.clone());
         upstream_machine = Some(machine);
     }
 
     if let Some(upstream) = &state.responses_upstream {
         if let Some(val) = upstream.get_models().await {
-            upstream_machine = val.get("machine").cloned();
+            if let Some(m) = val.get("machine").cloned() {
+                backends_meta.insert("ominix-ds4f-mlx".to_string(), m.clone());
+                if upstream_machine.is_none() {
+                    upstream_machine = Some(m);
+                }
+            }
             let max_model_len = std::env::var("OMINIX_MAX_MODEL_LEN")
                 .ok()
                 .and_then(|s| s.parse::<u64>().ok())
@@ -94,8 +117,15 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
                 .unwrap_or(131_072);
             if let Some(items) = val.get("data").and_then(|v| v.as_array()) {
                 for item in items {
+                    if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
+                        if !upstream.routes_model(id) {
+                            continue;
+                        }
+                    }
                     let mut obj = item.clone();
                     if let Some(map) = obj.as_object_mut() {
+                        map.entry("backend")
+                            .or_insert_with(|| serde_json::json!("ominix-ds4f-mlx"));
                         map.entry("max_model_len")
                             .or_insert_with(|| serde_json::json!(max_model_len));
                         map.entry("context_length")
@@ -197,6 +227,9 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
     if let Some(machine) = upstream_machine {
         payload["machine"] = machine;
     }
+    if !backends_meta.is_empty() {
+        payload["backends"] = serde_json::Value::Object(backends_meta);
+    }
     res.render(Json(payload));
     Ok(())
 }
@@ -206,7 +239,14 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
 pub async fn oasp_state(depot: &mut Depot, res: &mut Response) -> Result<(), StatusError> {
     let state = get_state(depot)?;
     if let Some(cluster) = &state.ascend_cluster {
-        let snap = cluster.build_oasp_engine_state(state).await;
+        let mut snap = cluster.build_oasp_engine_state(state).await;
+        if let Some(upstream) = &state.responses_upstream {
+            if let Some(mlx_snap) = upstream.oasp_state().await {
+                snap["secondary_backends"] = serde_json::json!({
+                    "ominix-ds4f-mlx": mlx_snap
+                });
+            }
+        }
         res.render(Json(snap));
         return Ok(());
     }

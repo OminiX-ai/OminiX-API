@@ -1,26 +1,28 @@
-//! Huawei Ascend 8x910B / 2x8x910B `vLLM-Ascend` cluster router, mode manager,
-//! and native `OASP/1.0-draft` streaming adapter.
+//! Huawei Ascend 8x910B / 2x8x910B (`OminiX-ds4f-ascend` pure-Rust CANN 9.3 &
+//! `vLLM-Ascend`) cluster router, mode manager, and native `OASP/1.0-draft` adapter.
 //!
 //! Modeled after `OminiX-ds4f-cluster`'s low-latency vs. high-throughput serving
 //! architecture and prefix-cache locality design, adapted for Atlas 800T A2
-//! (`8x910B1` single-node and `2x8x910B1` dual-node RoCE/HCCS) running
-//! `vLLM-Ascend` (e.g. `DeepSeek-V4.1-Flash` W4A8 + CPU-offloaded Engram).
+//! (`8x910B1` single-node and `2x8x910B1` dual-node RoCE/HCCS) running either
+//! `OminiX-ds4f-ascend` (`dsv41-ascend-serve`, pure Rust + CANN 9.3) or `vLLM-Ascend`.
 //!
-//! Configuration environment variables:
-//! - `OMINIX_ASCEND_UPSTREAMS` — comma-separated vLLM-Ascend base URLs
+//! Configuration environment variables (`OMINIX_DS4F_ASCEND_*` aliases auto-select
+//! backend `ominix-ds4f-ascend`):
+//! - `OMINIX_DS4F_ASCEND_UPSTREAMS` / `OMINIX_DS4F_ASCEND_URL` / `OMINIX_ASCEND_UPSTREAMS` /
+//!   `OMINIX_ASCEND_UPSTREAM_URL` — comma-separated backend base URLs
 //!   (e.g. `http://127.0.0.1:8000` or `http://172.16.0.87:8000,http://172.16.0.88:8000`).
-//!   Single-URL alias: `OMINIX_ASCEND_UPSTREAM_URL`.
-//! - `OMINIX_ASCEND_CLUSTER_TOPOLOGY` — `8x910b` | `2x8x910b` (auto-inferred from
-//!   replica count / mode when omitted).
-//! - `OMINIX_ASCEND_MODE` — `perf` | `throughput` | `throughput-max` |
-//!   `2node-colocated` | `2node-pd` (default `perf` for `8x910b`, `2node-colocated`
-//!   for `2x8x910b`).
-//! - `OMINIX_ASCEND_MODELS` — optional comma-separated model allowlist (empty = all).
-//! - `OMINIX_ASCEND_MODEL` — optional default model ID (otherwise discovered via `/v1/models`).
-//! - `OMINIX_ASCEND_UPSTREAM_TOKEN` / `OMINIX_ASCEND_UPSTREAM_TOKEN_FILE` — optional Bearer token.
-//! - `OMINIX_ASCEND_CTL_SCRIPT` — optional path to `dsv41-ctl.sh` enabling live
-//!   `POST /v1/ascend/mode` switching.
-//! - `OMINIX_ASCEND_MAX_SLOTS` — optional per-replica concurrency slot override.
+//! - `OMINIX_ASCEND_BACKEND` — `ominix-ds4f-ascend` | `ascend-vllm` (auto-detected from
+//!   `OMINIX_DS4F_ASCEND_*`, `ominix-ascend-ctl.sh`, or upstream `owned_by: ominix-ascend-rust`).
+//! - `OMINIX_DS4F_ASCEND_TOPOLOGY` / `OMINIX_ASCEND_CLUSTER_TOPOLOGY` — `8x910b` | `2x8x910b`.
+//! - `OMINIX_DS4F_ASCEND_MODE` / `OMINIX_ASCEND_MODE` — `perf` | `throughput` | `throughput-max` |
+//!   `2node-colocated` | `2node-pd`.
+//! - `OMINIX_DS4F_ASCEND_MODELS` / `OMINIX_ASCEND_MODELS` — optional comma-separated model allowlist
+//!   (use with `OMINIX_RESPONSES_UPSTREAM_MODELS` for Option C dual-backend Ascend + DS4F-MLX routing).
+//! - `OMINIX_DS4F_ASCEND_MODEL` / `OMINIX_ASCEND_MODEL` — optional default model ID.
+//! - `OMINIX_DS4F_ASCEND_TOKEN` / `OMINIX_ASCEND_UPSTREAM_TOKEN` / `*_TOKEN_FILE` — Bearer token.
+//! - `OMINIX_DS4F_ASCEND_CTL_SCRIPT` / `OMINIX_ASCEND_CTL_SCRIPT` — path to `ominix-ascend-ctl.sh`
+//!   enabling live `POST /v1/ascend/mode` switching.
+//! - `OMINIX_DS4F_ASCEND_MAX_SLOTS` / `OMINIX_ASCEND_MAX_SLOTS` — concurrency slot override.
 //! - `OMINIX_ASCEND_ENGRAM_CPU_OFFLOAD` — `true` (default) / `false`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -80,6 +82,58 @@ fn estimate_messages_tokens(messages: &[ChatMessage]) -> u32 {
         })
         .sum();
     (chars / 4).max(1) as u32
+}
+
+/// Runtime backend engine serving the Ascend 8x910B / 2x8x910B cluster.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AscendBackendKind {
+    /// Pure-Rust + Ascend C (`dav-c220-vec`) CANN 9.3 engine (`OminiX-ds4f-ascend` / `dsv41-ascend-serve`).
+    #[serde(rename = "ominix-ds4f-ascend")]
+    OminiXDs4fAscend,
+    /// Legacy Python `vLLM-Ascend` container runtime.
+    #[serde(rename = "ascend-vllm")]
+    AscendVllm,
+}
+
+impl AscendBackendKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OminiXDs4fAscend => "ominix-ds4f-ascend",
+            Self::AscendVllm => "ascend-vllm",
+        }
+    }
+
+    pub fn owned_by(self) -> &'static str {
+        match self {
+            Self::OminiXDs4fAscend => "ominix-ds4f-ascend",
+            Self::AscendVllm => "ominix-ascend-vllm",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ominix-ds4f-ascend"
+            | "ds4f-ascend"
+            | "ominix-ascend"
+            | "ominix-ascend-rust"
+            | "pure-rust"
+            | "rust" => Some(Self::OminiXDs4fAscend),
+            "ascend-vllm" | "vllm-ascend" | "vllm" => Some(Self::AscendVllm),
+            _ => None,
+        }
+    }
+}
+
+fn env_first(keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 /// Supported Huawei Ascend Atlas 800T A2 cluster topologies.
@@ -398,6 +452,8 @@ impl Drop for ReplicaInflightGuard {
 pub struct AscendClusterRouter {
     client: reqwest::Client,
     replicas: Vec<Arc<AscendReplica>>,
+    backend: AscendBackendKind,
+    backend_explicit: bool,
     topology: AscendTopology,
     active_mode: RwLock<AscendClusterMode>,
     mode_switch_lock: Mutex<()>,
@@ -416,16 +472,17 @@ pub struct AscendClusterRouter {
 }
 
 impl AscendClusterRouter {
-    /// Load from environment if `OMINIX_ASCEND_UPSTREAMS` or `OMINIX_ASCEND_UPSTREAM_URL` is set.
+    /// Load from environment if `OMINIX_DS4F_ASCEND_UPSTREAMS`, `OMINIX_DS4F_ASCEND_URL`,
+    /// `OMINIX_ASCEND_UPSTREAMS`, or `OMINIX_ASCEND_UPSTREAM_URL` is set.
     pub fn from_env() -> eyre::Result<Option<Self>> {
-        let raw_urls = std::env::var("OMINIX_ASCEND_UPSTREAMS")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                std::env::var("OMINIX_ASCEND_UPSTREAM_URL")
-                    .ok()
-                    .filter(|s| !s.trim().is_empty())
-            });
+        let ds4f_alias_used =
+            env_first(&["OMINIX_DS4F_ASCEND_UPSTREAMS", "OMINIX_DS4F_ASCEND_URL"]).is_some();
+        let raw_urls = env_first(&[
+            "OMINIX_DS4F_ASCEND_UPSTREAMS",
+            "OMINIX_DS4F_ASCEND_URL",
+            "OMINIX_ASCEND_UPSTREAMS",
+            "OMINIX_ASCEND_UPSTREAM_URL",
+        ]);
         let Some(raw_urls) = raw_urls else {
             return Ok(None);
         };
@@ -439,9 +496,7 @@ impl AscendClusterRouter {
             return Ok(None);
         }
 
-        let explicit_mode = std::env::var("OMINIX_ASCEND_MODE")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
+        let explicit_mode = env_first(&["OMINIX_DS4F_ASCEND_MODE", "OMINIX_ASCEND_MODE"])
             .map(|s| {
                 AscendClusterMode::parse(&s).ok_or_else(|| {
                     eyre::eyre!(
@@ -452,18 +507,19 @@ impl AscendClusterRouter {
             })
             .transpose()?;
 
-        let explicit_topology = std::env::var("OMINIX_ASCEND_CLUSTER_TOPOLOGY")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| {
-                AscendTopology::parse(&s).ok_or_else(|| {
-                    eyre::eyre!(
-                        "Invalid OMINIX_ASCEND_CLUSTER_TOPOLOGY {:?}; expected 8x910b or 2x8x910b",
-                        s
-                    )
-                })
+        let explicit_topology = env_first(&[
+            "OMINIX_DS4F_ASCEND_TOPOLOGY",
+            "OMINIX_ASCEND_CLUSTER_TOPOLOGY",
+        ])
+        .map(|s| {
+            AscendTopology::parse(&s).ok_or_else(|| {
+                eyre::eyre!(
+                    "Invalid OMINIX_ASCEND_CLUSTER_TOPOLOGY {:?}; expected 8x910b or 2x8x910b",
+                    s
+                )
             })
-            .transpose()?;
+        })
+        .transpose()?;
 
         let topology = explicit_topology.unwrap_or_else(|| {
             if urls.len() >= 2 || explicit_mode.is_some_and(AscendClusterMode::is_dual_node) {
@@ -477,20 +533,18 @@ impl AscendClusterRouter {
             AscendTopology::Dual2x8x910B => AscendClusterMode::TwoNodeColocated,
         });
 
-        let token = std::env::var("OMINIX_ASCEND_UPSTREAM_TOKEN")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+        let token = env_first(&["OMINIX_DS4F_ASCEND_TOKEN", "OMINIX_ASCEND_UPSTREAM_TOKEN"])
             .or_else(|| {
-                std::env::var("OMINIX_ASCEND_UPSTREAM_TOKEN_FILE")
-                    .ok()
-                    .and_then(|p| std::fs::read_to_string(p).ok())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
+                env_first(&[
+                    "OMINIX_DS4F_ASCEND_TOKEN_FILE",
+                    "OMINIX_ASCEND_UPSTREAM_TOKEN_FILE",
+                ])
+                .and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
             });
 
-        let allowed_models = std::env::var("OMINIX_ASCEND_MODELS")
-            .ok()
+        let allowed_models = env_first(&["OMINIX_DS4F_ASCEND_MODELS", "OMINIX_ASCEND_MODELS"])
             .map(|raw| {
                 raw.split(',')
                     .map(|s| s.trim().to_string())
@@ -499,21 +553,42 @@ impl AscendClusterRouter {
             })
             .filter(|set| !set.is_empty());
 
-        let configured_default_model = std::env::var("OMINIX_ASCEND_MODEL")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let configured_default_model =
+            env_first(&["OMINIX_DS4F_ASCEND_MODEL", "OMINIX_ASCEND_MODEL"]);
 
-        let ctl_script = std::env::var("OMINIX_ASCEND_CTL_SCRIPT")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
+        let ctl_script =
+            env_first(&["OMINIX_DS4F_ASCEND_CTL_SCRIPT", "OMINIX_ASCEND_CTL_SCRIPT"])
+                .map(PathBuf::from);
 
-        let max_slots_override = std::env::var("OMINIX_ASCEND_MAX_SLOTS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| n >= 1);
+        let explicit_backend = env_first(&["OMINIX_ASCEND_BACKEND"])
+            .map(|s| {
+                AscendBackendKind::parse(&s).ok_or_else(|| {
+                    eyre::eyre!(
+                        "Invalid OMINIX_ASCEND_BACKEND {:?}; expected ominix-ds4f-ascend or ascend-vllm",
+                        s
+                    )
+                })
+            })
+            .transpose()?;
+        let ctl_looks_rust = ctl_script
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                let lower = name.to_ascii_lowercase();
+                lower.contains("ominix-ascend") || lower.contains("ds4f-ascend")
+            });
+        let backend_explicit = explicit_backend.is_some();
+        let backend = explicit_backend.unwrap_or(if ds4f_alias_used || ctl_looks_rust {
+            AscendBackendKind::OminiXDs4fAscend
+        } else {
+            AscendBackendKind::AscendVllm
+        });
+
+        let max_slots_override =
+            env_first(&["OMINIX_DS4F_ASCEND_MAX_SLOTS", "OMINIX_ASCEND_MAX_SLOTS"])
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n >= 1);
 
         let engram_cpu_offload = std::env::var("OMINIX_ASCEND_ENGRAM_CPU_OFFLOAD")
             .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
@@ -563,6 +638,8 @@ impl AscendClusterRouter {
         Ok(Some(Self {
             client,
             replicas,
+            backend,
+            backend_explicit,
             topology,
             active_mode: RwLock::new(active_mode),
             mode_switch_lock: Mutex::new(()),
@@ -588,6 +665,25 @@ impl AscendClusterRouter {
         mode: AscendClusterMode,
         default_model: Option<String>,
     ) -> Self {
+        Self::for_test_with_backend(
+            urls,
+            AscendBackendKind::AscendVllm,
+            topology,
+            mode,
+            default_model,
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub fn for_test_with_backend(
+        urls: Vec<String>,
+        backend: AscendBackendKind,
+        topology: AscendTopology,
+        mode: AscendClusterMode,
+        default_model: Option<String>,
+        allowed_models: Option<BTreeSet<String>>,
+    ) -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(60))
@@ -610,11 +706,13 @@ impl AscendClusterRouter {
         Self {
             client,
             replicas,
+            backend,
+            backend_explicit: true,
             topology,
             active_mode: RwLock::new(mode),
             mode_switch_lock: Mutex::new(()),
             token: None,
-            allowed_models: None,
+            allowed_models,
             configured_default_model: default_model,
             discovered_model: RwLock::new(None),
             ctl_script: None,
@@ -625,6 +723,14 @@ impl AscendClusterRouter {
             affinity: RwLock::new(HashMap::new()),
             rr_cursor: AtomicUsize::new(0),
         }
+    }
+
+    pub fn backend_kind(&self) -> AscendBackendKind {
+        self.backend
+    }
+
+    pub fn backend_str(&self) -> &'static str {
+        self.backend.as_str()
     }
 
     pub fn topology(&self) -> AscendTopology {
@@ -797,6 +903,7 @@ impl AscendClusterRouter {
         let summary = json!({
             "configured": true,
             "ready": ready,
+            "backend": self.backend.as_str(),
             "topology": self.topology.as_str(),
             "mode": mode.as_str(),
             "healthy_replicas": healthy_count,
@@ -815,6 +922,7 @@ impl AscendClusterRouter {
             .ok()
             .flatten();
 
+        let mut effective_backend = self.backend;
         let mut models = Vec::new();
         let mut seen = HashSet::new();
         if let Some(val) = self.fetch_upstream_models().await {
@@ -822,7 +930,20 @@ impl AscendClusterRouter {
                 for item in items {
                     let mut obj = item.clone();
                     if let Some(id) = obj.get("id").and_then(Value::as_str) {
+                        if let Some(ref allowed) = self.allowed_models {
+                            if !allowed.contains(id) {
+                                continue;
+                            }
+                        }
                         seen.insert(id.to_string());
+                    }
+                    if !self.backend_explicit
+                        && obj
+                            .get("owned_by")
+                            .and_then(Value::as_str)
+                            .is_some_and(|o| o.contains("ominix-ascend") || o.contains("ds4f-ascend"))
+                    {
+                        effective_backend = AscendBackendKind::OminiXDs4fAscend;
                     }
                     if let Some(map) = obj.as_object_mut() {
                         let upstream_len = map
@@ -833,7 +954,7 @@ impl AscendClusterRouter {
                         map.entry("context_length").or_insert_with(|| json!(upstream_len));
                         map.entry("max_output_tokens")
                             .or_insert_with(|| json!(self.max_output_tokens));
-                        map.insert("backend".to_string(), json!("ascend-vllm"));
+                        map.insert("backend".to_string(), json!(effective_backend.as_str()));
                         map.insert("topology".to_string(), json!(self.topology.as_str()));
                         map.insert("mode".to_string(), json!(mode.as_str()));
                         map.insert("loaded".to_string(), json!(true));
@@ -853,13 +974,17 @@ impl AscendClusterRouter {
 
         // Also expose configured default model alias if explicitly set and not already listed.
         if let Some(ref alias) = self.configured_default_model {
-            if !seen.contains(alias) {
+            let allowed_ok = self
+                .allowed_models
+                .as_ref()
+                .map_or(true, |set| set.contains(alias));
+            if allowed_ok && !seen.contains(alias) {
                 models.push(json!({
                     "id": alias,
                     "object": "model",
                     "created": now_unix_s(),
-                    "owned_by": "ominix-ascend-vllm",
-                    "backend": "ascend-vllm",
+                    "owned_by": effective_backend.owned_by(),
+                    "backend": effective_backend.as_str(),
                     "topology": self.topology.as_str(),
                     "mode": mode.as_str(),
                     "loaded": !seen.is_empty(),
@@ -873,7 +998,7 @@ impl AscendClusterRouter {
 
         let machine = json!({
             "joined": !models.is_empty(),
-            "backend": "ascend-vllm",
+            "backend": effective_backend.as_str(),
             "topology": self.topology.as_str(),
             "mode": mode.as_str(),
             "profile": spec.profile,
@@ -934,7 +1059,7 @@ impl AscendClusterRouter {
                 "id": rep.id,
                 "url": rep.base_url,
                 "role": rep.role,
-                "backend": "ascend-vllm",
+                "backend": self.backend.as_str(),
                 "topology": self.topology.as_str(),
                 "mode": mode.as_str(),
                 "models": [primary_model],
@@ -976,7 +1101,7 @@ impl AscendClusterRouter {
             "protocol": OASP_PROTOCOL_VERSION,
             "ts_ms": now_ms(),
             "engine_epoch_id": state.oasp_runtime.engine_epoch_id,
-            "backend": "ascend-vllm",
+            "backend": self.backend.as_str(),
             "topology": self.topology.as_str(),
             "mode": mode.as_str(),
             "profile": spec.profile,
@@ -997,7 +1122,7 @@ impl AscendClusterRouter {
             AscendClusterMode::ALL.iter().map(|m| m.spec()).collect();
         json!({
             "status": "ok",
-            "backend": "ascend-vllm",
+            "backend": self.backend.as_str(),
             "protocol": OASP_PROTOCOL_VERSION,
             "topology": self.topology.as_str(),
             "interconnect": self.topology.interconnect(),
@@ -2438,5 +2563,40 @@ vllm:prefix_cache_queries_total{engine="0"} 10000.0
         assert_eq!(cluster.max_slots_per_replica().await, 64);
 
         server.abort();
+    }
+
+    #[test]
+    fn parses_ds4f_ascend_backend_and_dual_model_allowlist() {
+        assert_eq!(
+            AscendBackendKind::parse("ominix-ds4f-ascend"),
+            Some(AscendBackendKind::OminiXDs4fAscend)
+        );
+        assert_eq!(
+            AscendBackendKind::parse("ds4f-ascend"),
+            Some(AscendBackendKind::OminiXDs4fAscend)
+        );
+        assert_eq!(
+            AscendBackendKind::parse("pure-rust"),
+            Some(AscendBackendKind::OminiXDs4fAscend)
+        );
+        assert_eq!(
+            AscendBackendKind::parse("ascend-vllm"),
+            Some(AscendBackendKind::AscendVllm)
+        );
+
+        let allowed = BTreeSet::from(["dsv41-ascend".to_string()]);
+        let router = AscendClusterRouter::for_test_with_backend(
+            vec!["http://127.0.0.1:8000".to_string()],
+            AscendBackendKind::OminiXDs4fAscend,
+            AscendTopology::Single8x910B,
+            AscendClusterMode::Throughput,
+            Some("dsv41-ascend".to_string()),
+            Some(allowed),
+        );
+        assert_eq!(router.backend_str(), "ominix-ds4f-ascend");
+        assert_eq!(router.backend_kind().owned_by(), "ominix-ds4f-ascend");
+        assert!(router.routes_model("dsv41-ascend"));
+        // Option C: DS4F-MLX model falls through to ResponsesUpstream
+        assert!(!router.routes_model("dsv41-mlx"));
     }
 }
