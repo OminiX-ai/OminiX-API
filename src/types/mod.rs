@@ -10,6 +10,7 @@ mod error;
 mod image;
 mod responses;
 mod training;
+mod video;
 mod vlm;
 mod voice;
 
@@ -20,5 +21,6 @@ pub use error::*;
 pub use image::*;
 pub use responses::*;
 pub use training::*;
+pub use video::*;
 pub use vlm::*;
 pub use voice::*;

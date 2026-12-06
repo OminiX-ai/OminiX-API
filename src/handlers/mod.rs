@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod benchmark;
 pub mod chat;
 pub mod download;
 pub mod files;
@@ -10,5 +11,6 @@ pub mod oasp;
 pub mod responses;
 pub mod training;
 pub mod version;
+pub mod video;
 pub mod vlm;
 pub mod ws_tts;

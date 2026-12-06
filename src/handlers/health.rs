@@ -277,6 +277,13 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
             }));
         }
     }
+    if let Some(ref id) = status.video {
+        data.push(serde_json::json!({
+            "id": id, "object": "model", "created": now,
+            "owned_by": "local", "type": "video",
+            "endpoints": ["/v1/videos/generations"]
+        }));
+    }
     if let Some(ref id) = status.vlm {
         if !seen_ids.contains(id) && allow_local(id).await {
             seen_ids.insert(id.clone());
