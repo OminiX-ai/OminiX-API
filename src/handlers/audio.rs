@@ -27,6 +27,27 @@ const TRANSCRIPTION_TIMEOUT: Duration = Duration::from_secs(1800); // 30 minutes
 /// Timeout for text-to-speech (non-streaming WAV fallback)
 const TTS_TIMEOUT: Duration = Duration::from_secs(300); // 5 minutes (pool handles long text)
 
+/// Reject local audio/TTS routes when `cluster.json` explicitly disables `model_id`
+/// (or sets `strict_models: true` without enabling it).
+async fn ensure_cluster_audio_enabled(
+    state: &crate::state::AppState,
+    res: &mut Response,
+    model_id: &str,
+) -> bool {
+    if let Some(cluster) = state.cluster.as_ref() {
+        if !cluster.is_local_model_allowed(model_id).await {
+            render_error(
+                res,
+                salvo::http::StatusCode::NOT_FOUND,
+                &format!("model '{model_id}' is disabled or not enabled in cluster config"),
+                "model_not_found",
+            );
+            return false;
+        }
+    }
+    true
+}
+
 /// POST /v1/audio/transcriptions - Speech-to-text
 #[handler]
 pub async fn audio_transcriptions(
@@ -35,6 +56,9 @@ pub async fn audio_transcriptions(
     res: &mut Response,
 ) -> Result<(), StatusError> {
     let state = get_state(depot)?;
+    if !ensure_cluster_audio_enabled(&state, res, "qwen3-asr").await {
+        return Ok(());
+    }
 
     // Use larger body size limit for audio uploads (10MB)
     let request: TranscriptionRequest = req
@@ -68,6 +92,9 @@ pub async fn audio_speech(
     res: &mut Response,
 ) -> Result<(), StatusError> {
     let state = get_state(depot)?;
+    if !ensure_cluster_audio_enabled(&state, res, "qwen3-tts-customvoice").await {
+        return Ok(());
+    }
 
     let request: SpeechRequest = req.parse_json_with_max_size(10 * 1024 * 1024).await.map_err(|e| {
         tracing::error!("Failed to parse request: {}", e);
@@ -114,6 +141,9 @@ pub async fn audio_speech_clone(
     res: &mut Response,
 ) -> Result<(), StatusError> {
     let state = get_state(depot)?;
+    if !ensure_cluster_audio_enabled(&state, res, "qwen3-tts-base").await {
+        return Ok(());
+    }
 
     let wants_wav = req.query::<String>("format").as_deref() == Some("wav");
     let request = parse_clone_multipart(req).await?;
@@ -155,6 +185,9 @@ pub async fn tts_qwen3(
     res: &mut Response,
 ) -> Result<(), StatusError> {
     let state = get_state(depot)?;
+    if !ensure_cluster_audio_enabled(&state, res, "qwen3-tts-customvoice").await {
+        return Ok(());
+    }
 
     if state.server_config.is_category_disabled("tts") {
         render_error(
@@ -206,6 +239,9 @@ pub async fn tts_clone(
     res: &mut Response,
 ) -> Result<(), StatusError> {
     let state = get_state(depot)?;
+    if !ensure_cluster_audio_enabled(&state, res, "qwen3-tts-base").await {
+        return Ok(());
+    }
 
     if state.server_config.is_category_disabled("tts") {
         render_error(
@@ -253,6 +289,9 @@ pub async fn tts_sovits(
     res: &mut Response,
 ) -> Result<(), StatusError> {
     let state = get_state(depot)?;
+    if !ensure_cluster_audio_enabled(&state, res, "gpt-sovits").await {
+        return Ok(());
+    }
 
     if state.server_config.is_category_disabled("tts") {
         render_error(
@@ -297,6 +336,9 @@ pub async fn asr_qwen3(
     res: &mut Response,
 ) -> Result<(), StatusError> {
     let state = get_state(depot)?;
+    if !ensure_cluster_audio_enabled(&state, res, "qwen3-asr").await {
+        return Ok(());
+    }
 
     if state.server_config.is_category_disabled("asr") {
         render_error(
@@ -341,6 +383,9 @@ pub async fn asr_paraformer(
     res: &mut Response,
 ) -> Result<(), StatusError> {
     let state = get_state(depot)?;
+    if !ensure_cluster_audio_enabled(&state, res, "paraformer").await {
+        return Ok(());
+    }
 
     if state.server_config.is_category_disabled("asr") {
         render_error(

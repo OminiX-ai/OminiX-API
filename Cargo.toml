@@ -108,3 +108,7 @@ minicpm-sala-mlx = { path = "../OminiX-MLX/minicpm-sala-mlx", optional = true }
 [[bin]]
 name = "ominix-api"
 path = "src/main.rs"
+
+[[bin]]
+name = "ominix-node"
+path = "src/bin/ominix-node.rs"

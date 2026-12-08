@@ -102,11 +102,15 @@ pub enum InferenceRequest {
 #[derive(Clone, serde::Serialize)]
 pub struct ModelStatus {
     pub llm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm_context_length: Option<u64>,
     pub asr: Option<String>,
     pub tts: Option<String>,
     pub qwen3_tts: Option<String>,
     pub image: Option<String>,
     pub vlm: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vlm_context_length: Option<u64>,
     /// Ascend NPU backend availability
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ascend: Option<AscendStatus>,

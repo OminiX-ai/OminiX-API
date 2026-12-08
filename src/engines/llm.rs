@@ -56,11 +56,17 @@ enum ModelBackend {
 /// LLM inference engine supporting multiple model backends
 pub struct LlmEngine {
     model_type: String,
+    context_length: Option<u64>,
     backend: ModelBackend,
     tokenizer: Tokenizer,
 }
 
 impl LlmEngine {
+    /// Model context length parsed from `<model_dir>/config.json`, if declared.
+    pub fn context_length(&self) -> Option<u64> {
+        self.context_length
+    }
+
     /// Create a new LLM engine by loading a model
     ///
     /// Detects model type from config.json and loads the appropriate backend.
@@ -74,13 +80,14 @@ impl LlmEngine {
         let model_dir = resolve_model_dir(model_path)?;
         tracing::info!("Using model directory: {:?}", model_dir);
 
-        // Read config.json to determine model type
+        // Read config.json to determine model type and context window
         let config_path = model_dir.join("config.json");
         let config_content = std::fs::read_to_string(&config_path)
             .context("Failed to read config.json")?;
         let config: serde_json::Value = serde_json::from_str(&config_content)?;
         let model_type = config["model_type"].as_str().unwrap_or("").to_string();
-        tracing::info!("Model type: {}", model_type);
+        let context_length = crate::utils::parse_context_length_from_config(&config);
+        tracing::info!("Model type: {}, context_length: {:?}", model_type, context_length);
 
         // Load tokenizer
         let tokenizer_path = model_dir.join("tokenizer.json");
@@ -128,6 +135,7 @@ impl LlmEngine {
 
         Ok(Self {
             model_type,
+            context_length,
             backend,
             tokenizer,
         })

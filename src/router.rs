@@ -86,6 +86,42 @@ pub fn build_router(state: AppState) -> Router {
         .push(Router::with_path("health").get(handlers::health::health))
         .push(Router::with_path("readyz").get(handlers::health::readiness))
         .push(Router::with_path("version").get(handlers::version::get_version))
+        // Root-level DeepSeek API routes (official base_url = https://api.deepseek.com without /v1)
+        .push(
+            Router::new()
+                .hoop(bearer_auth_hoop)
+                .push(Router::with_path("models").get(handlers::health::list_models))
+                .push(Router::with_path("chat/completions").post(handlers::chat::chat_completions))
+                .push(
+                    Router::with_path("responses")
+                        .push(
+                            Router::new()
+                                .post(handlers::responses::responses_create)
+                                .get(handlers::responses::responses_ws),
+                        )
+                        .push(
+                            Router::with_path("{id}")
+                                .delete(handlers::responses::responses_delete),
+                        ),
+                )
+                .push(
+                    Router::with_path("files")
+                        .push(
+                            Router::new()
+                                .post(handlers::files::upload_file)
+                                .get(handlers::files::list_files),
+                        )
+                        .push(
+                            Router::with_path("{id}")
+                                .get(handlers::files::get_file)
+                                .delete(handlers::files::delete_file)
+                                .push(
+                                    Router::with_path("content")
+                                        .get(handlers::files::get_file_content),
+                                ),
+                        ),
+                ),
+        )
         .push(
             Router::with_path("v1")
                 .hoop(bearer_auth_hoop)
@@ -122,6 +158,23 @@ pub fn build_router(state: AppState) -> Router {
                                 .delete(handlers::responses::responses_delete),
                         ),
                 )
+                .push(
+                    Router::with_path("files")
+                        .push(
+                            Router::new()
+                                .post(handlers::files::upload_file)
+                                .get(handlers::files::list_files),
+                        )
+                        .push(
+                            Router::with_path("{id}")
+                                .get(handlers::files::get_file)
+                                .delete(handlers::files::delete_file)
+                                .push(
+                                    Router::with_path("content")
+                                        .get(handlers::files::get_file_content),
+                                ),
+                        ),
+                )
                 .push(Router::with_path("oasp/ws").get(handlers::oasp::oasp_ws))
                 .push(Router::with_path("oasp/state").get(handlers::health::oasp_state))
                 .push(
@@ -130,6 +183,13 @@ pub fn build_router(state: AppState) -> Router {
                         .push(Router::with_path("mode").post(handlers::ascend_cluster::ascend_switch_mode)),
                 )
                 .push(Router::with_path("ominix/ws").get(handlers::responses::ominix_inference_ws))
+                // ADR 0005 Cluster Control Plane
+                .push(
+                    Router::with_path("cluster")
+                        .push(Router::with_path("state").get(handlers::health::cluster_state))
+                        .push(Router::with_path("rebalance").post(handlers::health::cluster_rebalance))
+                        .push(Router::with_path("reload").post(handlers::health::cluster_reload)),
+                )
                 // .push(Router::with_path("chat/completions/ascend").post(handlers::chat::chat_completions_ascend))
                 // Audio — model-specific endpoints (preferred)
                 .push(Router::with_path("audio")

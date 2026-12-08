@@ -19,6 +19,7 @@ use salvo::prelude::*;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 mod chip;
+mod cluster;
 mod config;
 mod error;
 mod server_config;
@@ -230,6 +231,23 @@ async fn main() -> eyre::Result<()> {
         );
     }
 
+    let cluster = match cluster::ClusterConfig::from_env()? {
+        Some(cfg) => {
+            tracing::info!(
+                mode = cfg.mode.as_str(),
+                nodes = cfg.nodes.len(),
+                models = cfg.models.len(),
+                soft_wired_gb = cfg.soft_wired_gb,
+                hard_wired_gb = cfg.hard_wired_gb,
+                "Configured ADR 0005 cluster scheduler (OMINIX_CLUSTER_CONFIG)"
+            );
+            let sched = cluster::ClusterScheduler::new(cfg);
+            let _bg = sched.spawn_background_loops();
+            Some(sched)
+        }
+        None => None,
+    };
+
     let state = AppState {
         inference_tx,
         training_tx,
@@ -249,6 +267,7 @@ async fn main() -> eyre::Result<()> {
         responses_upstream,
         active_responses: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         oasp_runtime: std::sync::Arc::new(handlers::oasp::OaspRuntime::default()),
+        cluster,
     };
 
     #[cfg(unix)]
@@ -326,6 +345,8 @@ async fn main() -> eyre::Result<()> {
     tracing::info!("  GET    /v1/ascend/cluster        (Ascend 8x910B / 2x8x910B Cluster Status)");
     tracing::info!("  POST   /v1/ascend/mode           (Switch perf / throughput / 2node mode)");
     tracing::info!("  WS     /v1/ominix/ws             (ADR 0002 ominix-inference/v1 JSON-RPC 2.0)");
+    tracing::info!("  GET    /v1/cluster/state         (ADR 0005 Cluster scheduler telemetry)");
+    tracing::info!("  POST   /v1/cluster/rebalance     (ADR 0005 Cluster rebalance / mode control)");
     tracing::info!("  --- TTS (model-specific) ---");
     tracing::info!("  POST /v1/audio/tts/qwen3       (Qwen3-TTS preset voices)");
     tracing::info!("  POST /v1/audio/tts/clone        (Qwen3-TTS voice cloning)");

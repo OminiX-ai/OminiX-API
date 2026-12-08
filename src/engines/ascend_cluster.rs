@@ -2490,6 +2490,7 @@ vllm:prefix_cache_queries_total{engine="0"} 10000.0
             responses_upstream: None,
             active_responses: Arc::new(AtomicUsize::new(0)),
             oasp_runtime: Arc::new(crate::handlers::oasp::OaspRuntime::default()),
+            cluster: None,
         };
 
         // 1. Live engine/state scrapes mock vLLM /metrics

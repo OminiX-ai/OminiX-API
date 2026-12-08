@@ -473,11 +473,13 @@ pub fn inference_thread(
             InferenceRequest::GetModelStatus { response_tx } => {
                 let status = ModelStatus {
                     llm: current_llm_model.clone(),
+                    llm_context_length: llm_engine.as_ref().and_then(|e| e.context_length()),
                     asr: current_asr_model.clone(),
                     tts: current_tts_model.clone(),
                     qwen3_tts: qwen3_tts.current_variant_name().map(|s| s.to_string()),
                     image: current_image_model.clone(),
                     vlm: current_vlm_model.clone(),
+                    vlm_context_length: vlm_engine.as_ref().and_then(|e| e.context_length()),
                     ascend: None, // Populated by handler from AppState
                 };
                 let _ = response_tx.send(status);
@@ -529,11 +531,13 @@ pub fn inference_thread(
             InferenceRequest::GetModelStatus { response_tx } => {
                 let _ = response_tx.send(ModelStatus {
                     llm: None,
+                    llm_context_length: None,
                     asr: None,
                     tts: None,
                     qwen3_tts: None,
                     image: None,
                     vlm: None,
+                    vlm_context_length: None,
                     ascend: None,
                 });
             }

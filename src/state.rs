@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc, RwLock};
 
+use crate::cluster::ClusterScheduler;
 use crate::download;
 use crate::engines::ascend::AscendConfig;
 use crate::engines::ascend_cluster::AscendClusterRouter;
@@ -59,4 +60,7 @@ pub struct AppState {
     pub active_responses: Arc<AtomicUsize>,
     /// Cluster-scoped OASP/1.0 runtime (Context trees, Tasks, Groups) shared across UDS & WS.
     pub oasp_runtime: Arc<OaspRuntime>,
+    /// Optional ADR 0005 cluster placement & dynamic multi-model load/evict scheduler
+    /// (enabled via `OMINIX_CLUSTER_CONFIG`).
+    pub cluster: Option<Arc<ClusterScheduler>>,
 }
