@@ -2955,6 +2955,7 @@ mod tests {
             download_cancel_flags: Default::default(),
             server_config: Arc::new(ServerConfig::default()),
             sglang_router: None,
+            ascend_cluster: None,
             ascend_config: None,
             ascend_tts_backend: None,
             response_store: Arc::new(RwLock::new(ResponseStore::default())),

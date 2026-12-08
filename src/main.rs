@@ -80,6 +80,8 @@ async fn main() -> eyre::Result<()> {
     let mut config = Config::from_env();
     let server_config = std::sync::Arc::new(server_config::ServerConfig::load());
     let sglang_router = engines::sglang::SglangRouter::from_env()?;
+    let ascend_cluster = engines::ascend_cluster::AscendClusterRouter::from_env()?
+        .map(std::sync::Arc::new);
     tracing::info!(
         "Starting OminiX-API v{} on port {}",
         version::full_version(),
@@ -117,6 +119,16 @@ async fn main() -> eyre::Result<()> {
         );
     }
     let has_sglang_router = sglang_router.is_some();
+
+    if let Some(ref cluster) = ascend_cluster {
+        let mode = cluster.active_mode().await;
+        tracing::info!(
+            topology = cluster.topology().as_str(),
+            mode = mode.as_str(),
+            replicas = ?cluster.replica_urls(),
+            "Configured Huawei Ascend vLLM cluster router (OASP/1.0-draft enabled)"
+        );
+    }
 
     // Validate app manifest if provided
     if let Some(ref manifest_path) = config.app_manifest {
@@ -246,6 +258,7 @@ async fn main() -> eyre::Result<()> {
         download_cancel_flags,
         server_config,
         sglang_router: sglang_router.map(std::sync::Arc::new),
+        ascend_cluster,
         ascend_config,
         ascend_tts_backend,
         response_store: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -328,6 +341,9 @@ async fn main() -> eyre::Result<()> {
     tracing::info!("  DELETE /v1/responses/{{id}}        (Delete stored response anchor)");
     tracing::info!("  WS     /v1/responses             (OpenAI Responses WebSocket mode)");
     tracing::info!("  WS     /v1/oasp/ws               (OASP/1.0 Open Agentic Session Protocol)");
+    tracing::info!("  GET    /v1/oasp/state            (OASP/1.0 Live Engine & Cluster Telemetry)");
+    tracing::info!("  GET    /v1/ascend/cluster        (Ascend 8x910B / 2x8x910B Cluster Status)");
+    tracing::info!("  POST   /v1/ascend/mode           (Switch perf / throughput / 2node mode)");
     tracing::info!("  WS     /v1/ominix/ws             (ADR 0002 ominix-inference/v1 JSON-RPC 2.0)");
     tracing::info!("  GET    /v1/cluster/state         (ADR 0005 Cluster scheduler telemetry)");
     tracing::info!("  POST   /v1/cluster/rebalance     (ADR 0005 Cluster rebalance / mode control)");

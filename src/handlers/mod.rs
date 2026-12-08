@@ -1,3 +1,4 @@
+pub mod ascend_cluster;
 pub mod audio;
 pub mod chat;
 pub mod download;

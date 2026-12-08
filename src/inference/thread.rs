@@ -1,3 +1,5 @@
+#[cfg(feature = "mlx")]
+mod mlx_thread {
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -9,7 +11,7 @@ use crate::engines::{asr, image, llm, tts, vlm};
 use crate::inference::tts_pool::{Qwen3TtsEngines, TtsPoolConfig};
 use crate::types::{TranscriptionRequest, TranscriptionResponse};
 
-use super::{InferenceRequest, ModelStatus};
+use super::super::{InferenceRequest, ModelStatus};
 
 /// One transcription waiting to be served, with the caller to reply to.
 struct PendingTranscribe {
@@ -505,4 +507,93 @@ pub fn inference_thread(
     }
 
     tracing::info!("Inference thread shutting down");
+}
+}
+
+#[cfg(feature = "mlx")]
+pub use mlx_thread::inference_thread;
+
+/// Lightweight non-MLX inference thread (used for `ascend-vllm` / Linux servers
+/// where LLM inference is served by Ascend vLLM / SGLang / Responses upstreams).
+#[cfg(not(feature = "mlx"))]
+pub fn inference_thread(
+    _config: crate::config::Config,
+    _tts_pool_config: crate::inference::tts_pool::TtsPoolConfig,
+    mut rx: tokio::sync::mpsc::Receiver<super::InferenceRequest>,
+    ready_tx: tokio::sync::oneshot::Sender<()>,
+) {
+    use super::{AudioChunk, InferenceRequest, ModelStatus};
+    tracing::info!("Inference thread ready (non-MLX server mode: Ascend/vLLM/OASP gateway)");
+    let _ = ready_tx.send(());
+
+    while let Some(req) = rx.blocking_recv() {
+        match req {
+            InferenceRequest::GetModelStatus { response_tx } => {
+                let _ = response_tx.send(ModelStatus {
+                    llm: None,
+                    llm_context_length: None,
+                    asr: None,
+                    tts: None,
+                    qwen3_tts: None,
+                    image: None,
+                    vlm: None,
+                    vlm_context_length: None,
+                    ascend: None,
+                });
+            }
+            InferenceRequest::ReloadVoices { response_tx } => {
+                let _ = response_tx.send(Ok(()));
+            }
+            InferenceRequest::KeepWarmAsr => {}
+            InferenceRequest::Chat { response_tx, .. } => {
+                let _ = response_tx.send(Err(eyre::eyre!(
+                    "No local MLX LLM loaded; configure OMINIX_ASCEND_UPSTREAMS, OMINIX_RESPONSES_UPSTREAM_URL, or OMINIX_V0_SCHEDULER_URL"
+                )));
+            }
+            InferenceRequest::Transcribe { response_tx, .. } => {
+                let _ = response_tx.send(Err(eyre::eyre!("Local MLX ASR requires feature `mlx`")));
+            }
+            InferenceRequest::Speech { response_tx, .. } => {
+                let _ = response_tx.send(Err(eyre::eyre!("Local MLX TTS requires feature `mlx`")));
+            }
+            InferenceRequest::SpeechStream { chunk_tx, .. } => {
+                let _ = chunk_tx.blocking_send(AudioChunk::Error(
+                    "Local MLX TTS requires feature `mlx`".to_string(),
+                ));
+            }
+            InferenceRequest::SpeechClone { response_tx, .. } => {
+                let _ = response_tx.send(Err(eyre::eyre!("Local MLX TTS clone requires feature `mlx`")));
+            }
+            InferenceRequest::Image { response_tx, .. } => {
+                let _ = response_tx.send(Err(eyre::eyre!("Local MLX image gen requires feature `mlx`")));
+            }
+            InferenceRequest::VlmCompletion { response_tx, .. } => {
+                let _ = response_tx.send(Err(eyre::eyre!("Local MLX VLM requires feature `mlx`")));
+            }
+            InferenceRequest::LoadLlmModel { response_tx, .. }
+            | InferenceRequest::LoadAsrModel { response_tx, .. }
+            | InferenceRequest::LoadTtsModel { response_tx, .. }
+            | InferenceRequest::LoadImageModel { response_tx, .. }
+            | InferenceRequest::LoadVlmModel { response_tx, .. }
+            | InferenceRequest::LoadQwen3TtsModel { response_tx, .. }
+            | InferenceRequest::UnloadModel { response_tx, .. } => {
+                let _ = response_tx.send(Err(eyre::eyre!("Dynamic MLX model load/unload requires feature `mlx`")));
+            }
+            InferenceRequest::Qwen3Tts(tts_req) => {
+                use crate::inference::tts_pool::TtsRequest;
+                let msg = "Local MLX Qwen3-TTS requires feature `mlx`";
+                match tts_req {
+                    TtsRequest::Speech { response_tx, .. }
+                    | TtsRequest::SpeechClone { response_tx, .. }
+                    | TtsRequest::SpeechOneSentence { response_tx, .. }
+                    | TtsRequest::CloneOneSentence { response_tx, .. } => {
+                        let _ = response_tx.send(Err(eyre::eyre!(msg)));
+                    }
+                    TtsRequest::PrepareCloneRef { response_tx, .. } => {
+                        let _ = response_tx.send(Err(eyre::eyre!(msg)));
+                    }
+                }
+            }
+        }
+    }
 }

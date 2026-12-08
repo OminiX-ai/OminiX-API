@@ -177,6 +177,11 @@ pub fn build_router(state: AppState) -> Router {
                 )
                 .push(Router::with_path("oasp/ws").get(handlers::oasp::oasp_ws))
                 .push(Router::with_path("oasp/state").get(handlers::health::oasp_state))
+                .push(
+                    Router::with_path("ascend")
+                        .push(Router::with_path("cluster").get(handlers::ascend_cluster::ascend_cluster_status))
+                        .push(Router::with_path("mode").post(handlers::ascend_cluster::ascend_switch_mode)),
+                )
                 .push(Router::with_path("ominix/ws").get(handlers::responses::ominix_inference_ws))
                 // ADR 0005 Cluster Control Plane
                 .push(

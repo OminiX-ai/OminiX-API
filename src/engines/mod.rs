@@ -1,10 +1,16 @@
 pub mod ascend;
+pub mod ascend_cluster;
+#[cfg(feature = "mlx")]
 pub mod asr;
+#[cfg(feature = "mlx")]
 pub mod image;
+#[cfg(feature = "mlx")]
 pub mod llm;
 pub mod qwen3_tts;
 pub mod sglang;
+#[cfg(feature = "mlx")]
 pub mod tts;
 pub mod tts_backends;
 pub mod tts_trait;
+#[cfg(feature = "mlx")]
 pub mod vlm;

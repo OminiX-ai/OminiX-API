@@ -17,26 +17,51 @@ pub async fn health(res: &mut Response) {
 
 /// GET /readyz - Readiness check for configured external inference routes.
 ///
-/// Process liveness remains `/health`. When no OminiX-SGLang route is
-/// configured, local-only operation is immediately ready.
+/// Process liveness remains `/health`. When neither Ascend vLLM cluster nor
+/// OminiX-SGLang route is configured, local-only operation is immediately ready.
 #[handler]
 pub async fn readiness(depot: &mut Depot, res: &mut Response) -> Result<(), StatusError> {
     let state = get_state(depot)?;
-    let Some(router) = &state.sglang_router else {
-        res.render(Json(serde_json::json!({
-            "status": "ready",
-            "sglang_cuda": {"configured": false}
-        })));
-        return Ok(());
+    let mut ready = true;
+    let ascend_status = match &state.ascend_cluster {
+        Some(cluster) => {
+            let (ok, summary) = cluster.readiness_summary().await;
+            if !ok {
+                ready = false;
+            }
+            summary
+        }
+        None => serde_json::json!({"configured": false}),
+    };
+    let sglang_status = match &state.sglang_router {
+        Some(router) => {
+            let st = router.status().await;
+            if !st.model_ready {
+                ready = false;
+            }
+            serde_json::to_value(st).unwrap_or_default()
+        }
+        None => serde_json::json!({"configured": false}),
     };
 
-    let status = router.status().await;
-    if !status.model_ready {
+    let ds4f_mlx_status = match &state.responses_upstream {
+        Some(up) => serde_json::json!({
+            "configured": true,
+            "backend": "ominix-ds4f-mlx",
+            "url": up.base_url(),
+        }),
+        None => serde_json::json!({"configured": false}),
+    };
+
+    if !ready {
         res.status_code(salvo::http::StatusCode::SERVICE_UNAVAILABLE);
     }
     res.render(Json(serde_json::json!({
-        "status": if status.model_ready { "ready" } else { "not_ready" },
-        "sglang_cuda": status
+        "status": if ready { "ready" } else { "not_ready" },
+        "ascend": ascend_status,
+        "ascend_vllm": ascend_status,
+        "ds4f_mlx": ds4f_mlx_status,
+        "sglang_cuda": sglang_status
     })));
     Ok(())
 }
@@ -61,6 +86,24 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
     let mut data = Vec::new();
     let mut seen_ids = std::collections::HashSet::<String>::new();
     let mut upstream_machine: Option<serde_json::Value> = None;
+    let mut backends_meta = serde_json::Map::new();
+
+    if let Some(cluster) = &state.ascend_cluster {
+        let (ascend_models, machine) = cluster.models_and_machine().await;
+        for m in &ascend_models {
+            if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
+                seen_ids.insert(id.to_string());
+            }
+        }
+        data.extend(ascend_models);
+        let key = machine
+            .get("backend")
+            .and_then(|v| v.as_str())
+            .unwrap_or(cluster.backend_str())
+            .to_string();
+        backends_meta.insert(key, machine.clone());
+        upstream_machine = Some(machine);
+    }
 
     // ADR 0005 cluster-managed models (both resident/loaded and cold/load-on-demand).
     if let Some(cluster) = &state.cluster {
@@ -113,7 +156,12 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
 
     if let Some(upstream) = &state.responses_upstream {
         if let Some(val) = upstream.get_models().await {
-            upstream_machine = val.get("machine").cloned();
+            if let Some(m) = val.get("machine").cloned() {
+                backends_meta.insert("ominix-ds4f-mlx".to_string(), m.clone());
+                if upstream_machine.is_none() {
+                    upstream_machine = Some(m);
+                }
+            }
             let upstream_model_dir = std::env::var("OMINIX_UPSTREAM_MODEL_DIR")
                 .ok()
                 .filter(|s| !s.trim().is_empty())
@@ -139,7 +187,7 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
             if let Some(items) = val.get("data").and_then(|v| v.as_array()) {
                 for item in items {
                     if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                        if seen_ids.contains(id) {
+                        if !upstream.routes_model(id) || seen_ids.contains(id) {
                             continue;
                         }
                         if let Some(cluster) = &state.cluster {
@@ -151,8 +199,17 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
                     }
                     let mut obj = item.clone();
                     if let Some(map) = obj.as_object_mut() {
+                        map.entry("backend")
+                            .or_insert_with(|| serde_json::json!("ominix-ds4f-mlx"));
                         map.entry("state")
                             .or_insert_with(|| serde_json::json!("loaded"));
+                        map.entry("endpoints").or_insert_with(|| {
+                            serde_json::json!([
+                                "/v1/chat/completions",
+                                "/v1/responses",
+                                "/v1/oasp/ws"
+                            ])
+                        });
                     }
                     enrich_upstream_model_entry(
                         &mut obj,
@@ -310,6 +367,9 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
     if let Some(machine) = upstream_machine {
         payload["machine"] = machine;
     }
+    if !backends_meta.is_empty() {
+        payload["backends"] = serde_json::Value::Object(backends_meta);
+    }
     res.render(Json(payload));
     Ok(())
 }
@@ -318,6 +378,18 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
 #[handler]
 pub async fn oasp_state(depot: &mut Depot, res: &mut Response) -> Result<(), StatusError> {
     let state = get_state(depot)?;
+    if let Some(cluster) = &state.ascend_cluster {
+        let mut snap = cluster.build_oasp_engine_state(state).await;
+        if let Some(upstream) = &state.responses_upstream {
+            if let Some(mlx_snap) = upstream.oasp_state().await {
+                snap["secondary_backends"] = serde_json::json!({
+                    "ominix-ds4f-mlx": mlx_snap
+                });
+            }
+        }
+        res.render(Json(snap));
+        return Ok(());
+    }
     if let Some(upstream) = &state.responses_upstream {
         if let Some(snap) = upstream.oasp_state().await {
             res.render(Json(snap));
@@ -515,9 +587,15 @@ pub async fn model_status(depot: &mut Depot, res: &mut Response) -> Result<(), S
         }),
     };
 
+    let ascend_vllm = match &state.ascend_cluster {
+        Some(cluster) => cluster.readiness_summary().await.1,
+        None => serde_json::json!({"configured": false}),
+    };
+
     res.render(Json(serde_json::json!({
         "status": "success",
         "models": status,
+        "ascend_vllm": ascend_vllm,
         "sglang_cuda": sglang_cuda
     })));
     Ok(())

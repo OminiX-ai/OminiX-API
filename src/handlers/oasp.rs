@@ -607,7 +607,7 @@ impl OaspRuntime {
         }
     }
 
-    async fn on_task_terminal(&self, state: &AppState, task_id: &str, outcome: &str) {
+    pub(crate) async fn on_task_terminal(&self, state: &AppState, task_id: &str, outcome: &str) {
         let group_id = {
             let tasks = self.tasks.read().await;
             tasks.get(task_id).and_then(|t| t.group_id.clone())
@@ -642,8 +642,12 @@ impl OaspRuntime {
     }
 }
 
-/// Build an ADR 0003 `engine/state` snapshot, incorporating live `dsv41-serve` and ADR 0005 cluster telemetry.
+/// Build an ADR 0003 `engine/state` snapshot, incorporating live Ascend, `dsv41-serve`, and ADR 0005 cluster telemetry.
 pub async fn build_oasp_engine_state(state: &AppState) -> Value {
+    if let Some(cluster) = state.ascend_cluster.as_ref() {
+        return cluster.build_oasp_engine_state(state).await;
+    }
+
     let active_local = state.active_responses.load(Ordering::Relaxed);
     let stored_local = state.response_store.read().await.len();
     let ctx_count = state.oasp_runtime.contexts.read().await.len();
@@ -835,18 +839,24 @@ pub async fn handle_oasp_frame(
                 }
             }
             if let Some(replicas) = eng_state.get("replicas").and_then(Value::as_array) {
+                let mut seen_models = HashSet::new();
                 for r in replicas {
+                    let ctx_win = r.get("context_window").and_then(Value::as_u64);
                     if let Some(ms) = r.get("models").and_then(Value::as_array) {
                         for m in ms {
                             if let Some(mid) = m.as_str() {
                                 if seen_models.insert(mid.to_string()) {
-                                    models.push(json!({
+                                    let mut entry = json!({
                                         "id": mid,
                                         "modality": "llm",
                                         "state": "loaded",
                                         "kv_tiers": ["l1", "l1.5", "l2"],
                                         "preemption_modes": ["pause_in_slot"],
-                                    }));
+                                    });
+                                    if let Some(win) = ctx_win {
+                                        entry["context_window"] = json!(win);
+                                    }
+                                    models.push(entry);
                                 }
                             }
                         }
@@ -1593,6 +1603,22 @@ async fn handle_ctx_fork(
     let mut selected_replica_id: Option<String> = None;
     let (anchor_id, token_count, cached_tokens, tier, semantic_cp) = if warm == "none" {
         (None, 0u64, 0u64, "cold".to_string(), Value::Null)
+    } else if let Some(cluster) = state
+        .ascend_cluster
+        .as_ref()
+        .filter(|c| c.routes_model(&model))
+    {
+        let (rid, aid, in_tok, cached, tier, cp) = cluster
+            .execute_oasp_ctx_fork(
+                state,
+                parent_rec.as_ref().and_then(|p| p.anchor_id.as_deref()),
+                parent_rec.as_ref().map(|p| p.replica_id.as_str()),
+                &body,
+                warm,
+            )
+            .await?;
+        selected_replica_id = Some(rid);
+        (aid, in_tok, cached, tier, cp)
     } else if let Some(cluster) = state.cluster.as_ref() {
         if cluster.routes_model(&model).await {
             let prefix_key = extract_prefix_key_from_oasp(params, parent_ctx_id.as_deref());
@@ -1727,15 +1753,24 @@ async fn handle_ctx_fork(
     };
 
     let ctx_id = next_id("ctx");
-    let replica_id = selected_replica_id.unwrap_or_else(|| {
-        if state.responses_upstream.is_some() {
-            "ds4f-0".to_string()
-        } else if state.sglang_router.is_some() {
-            "sglang-0".to_string()
-        } else {
-            "mlx-local-0".to_string()
-        }
-    });
+    let replica_id = if let Some(rid) = selected_replica_id {
+        rid
+    } else if let Some(cluster) = state
+        .ascend_cluster
+        .as_ref()
+        .filter(|c| c.routes_model(&model))
+    {
+        let (_, rep) = cluster
+            .select_replica(parent_ctx_id.as_deref().or(Some(ctx_id.as_str())))
+            .await;
+        rep.id.clone()
+    } else if state.responses_upstream.is_some() {
+        "ds4f-0".to_string()
+    } else if state.sglang_router.is_some() {
+        "sglang-0".to_string()
+    } else {
+        "mlx-local-0".to_string()
+    };
     let pinned_until_ms = pin_ttl_ms.map(|ttl| now_ms().saturating_add(ttl.min(600_000)));
     if let (Some(cluster), Some(until)) = (state.cluster.as_ref(), pinned_until_ms) {
         cluster
@@ -1996,15 +2031,29 @@ async fn handle_task_submit(
         .unwrap_or_else(|| class_default_preemptible(&class));
 
     let replica_id = if modality == "asr" || modality == "tts" {
-        "mlx-local-0"
+        "mlx-local-0".to_string()
+    } else if let Some(cluster) = state
+        .ascend_cluster
+        .as_ref()
+        .filter(|c| c.routes_model(&model))
+    {
+        if let Some(ref c) = ctx_rec {
+            if cluster.replica_index_by_id(&c.replica_id).is_some() {
+                c.replica_id.clone()
+            } else {
+                cluster.select_replica(ctx_id.as_deref()).await.1.id.clone()
+            }
+        } else {
+            cluster.select_replica(ctx_id.as_deref()).await.1.id.clone()
+        }
     } else if state.cluster.is_some() {
-        "cluster-pending"
+        "cluster-pending".to_string()
     } else if state.responses_upstream.is_some() {
-        "ds4f-0"
+        "ds4f-0".to_string()
     } else if state.sglang_router.is_some() {
-        "sglang-0"
+        "sglang-0".to_string()
     } else {
-        "mlx-local-0"
+        "mlx-local-0".to_string()
     };
 
     let mut body = json!({"model": model, "stream": true});
@@ -2166,6 +2215,27 @@ async fn handle_task_submit(
                 t_submit,
             )
             .await;
+            return;
+        }
+
+        if let Some(cluster) = st_exec
+            .ascend_cluster
+            .as_ref()
+            .filter(|c| c.routes_model(&model_exec))
+            .cloned()
+        {
+            cluster
+                .run_oasp_task_streaming(
+                    &st_exec,
+                    &tid_exec,
+                    owner_exec,
+                    parent_ctx_exec,
+                    Some(&replica_exec),
+                    cache_write,
+                    body,
+                    t_submit,
+                )
+                .await;
             return;
         }
 
@@ -3190,6 +3260,7 @@ mod tests {
             download_cancel_flags: Default::default(),
             server_config: Arc::new(ServerConfig::default()),
             sglang_router: None,
+            ascend_cluster: None,
             ascend_config: None,
             ascend_tts_backend: None,
             response_store: Arc::new(RwLock::new(ResponseStore::default())),
