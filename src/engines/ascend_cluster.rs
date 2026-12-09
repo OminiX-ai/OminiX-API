@@ -468,6 +468,8 @@ pub struct AscendClusterRouter {
     max_output_tokens: u64,
     /// Sticky session affinity: `ctx_id` / `previous_response_id` / `session_id` -> replica idx.
     affinity: RwLock<HashMap<String, usize>>,
+    /// Native engine OASP context mapping: gateway `ctx_id` / `anchor_id` -> `(replica_idx, engine_ctx_id)`.
+    engine_ctx_ids: RwLock<HashMap<String, (usize, String)>>,
     rr_cursor: AtomicUsize,
 }
 
@@ -653,6 +655,7 @@ impl AscendClusterRouter {
             max_model_len,
             max_output_tokens,
             affinity: RwLock::new(HashMap::new()),
+            engine_ctx_ids: RwLock::new(HashMap::new()),
             rr_cursor: AtomicUsize::new(0),
         }))
     }
@@ -721,6 +724,7 @@ impl AscendClusterRouter {
             max_model_len: 131_072,
             max_output_tokens: 65_536,
             affinity: RwLock::new(HashMap::new()),
+            engine_ctx_ids: RwLock::new(HashMap::new()),
             rr_cursor: AtomicUsize::new(0),
         }
     }
@@ -1191,6 +1195,7 @@ impl AscendClusterRouter {
         if apply_script && self.ctl_script.is_some() {
             *self.discovered_model.write().await = None;
             self.affinity.write().await.clear();
+            self.engine_ctx_ids.write().await.clear();
             let _ = self.fetch_upstream_models().await;
         }
 
@@ -1231,34 +1236,160 @@ impl AscendClusterRouter {
         Ok((replica.id.clone(), resp))
     }
 
-    /// Lightweight 1-token prefix warmup for OASP `ctx.fork(warm="eager")` so vLLM-Ascend's
-    /// Automatic Prefix Cache (APC) pre-populates KV blocks on NPU HBM.
+    async fn bind_engine_ctx(&self, key: &str, replica_idx: usize, engine_ctx_id: String) {
+        let mut map = self.engine_ctx_ids.write().await;
+        if map.len() >= 4096 && !map.contains_key(key) {
+            map.clear();
+        }
+        map.insert(key.to_string(), (replica_idx, engine_ctx_id));
+    }
+
+    async fn lookup_engine_ctx(&self, key: &str) -> Option<(usize, String)> {
+        self.engine_ctx_ids.read().await.get(key).cloned()
+    }
+
+    /// Pin an active OASP context's KV blocks directly in `OminiX-ds4f-ascend` NPU HBM (`PrefixBlockManager`).
+    pub async fn pin_engine_ctx(&self, key: &str, ttl_ms: u64) -> bool {
+        if self.backend != AscendBackendKind::OminiXDs4fAscend {
+            return false;
+        }
+        let Some((rep_idx, engine_ctx_id)) = self.lookup_engine_ctx(key).await else {
+            return false;
+        };
+        let Some(replica) = self.replicas.get(rep_idx) else {
+            return false;
+        };
+        let url = format!("{}/v1/oasp/pin", replica.api_root());
+        let payload = json!({
+            "ctx_id": engine_ctx_id,
+            "ttl_ms": ttl_ms.clamp(1_000, 600_000),
+        });
+        let req = self.apply_auth(
+            self.client
+                .post(url)
+                .header(CONTENT_TYPE, "application/json")
+                .timeout(Duration::from_secs(10))
+                .json(&payload),
+        );
+        matches!(req.send().await, Ok(r) if r.status().is_success())
+    }
+
+    /// Unpin (and optionally drop) an OASP context's KV blocks in `OminiX-ds4f-ascend` NPU HBM.
+    pub async fn unpin_engine_ctx(&self, key: &str, drop_ctx: bool) -> bool {
+        let entry = if drop_ctx {
+            self.engine_ctx_ids.write().await.remove(key)
+        } else {
+            self.lookup_engine_ctx(key).await
+        };
+        if self.backend != AscendBackendKind::OminiXDs4fAscend {
+            return false;
+        }
+        let Some((rep_idx, engine_ctx_id)) = entry else {
+            return false;
+        };
+        let Some(replica) = self.replicas.get(rep_idx) else {
+            return false;
+        };
+        let url = format!("{}/v1/oasp/unpin", replica.api_root());
+        let payload = json!({
+            "ctx_id": engine_ctx_id,
+            "drop": drop_ctx,
+        });
+        let req = self.apply_auth(
+            self.client
+                .post(url)
+                .header(CONTENT_TYPE, "application/json")
+                .timeout(Duration::from_secs(10))
+                .json(&payload),
+        );
+        matches!(req.send().await, Ok(r) if r.status().is_success())
+    }
+
+    /// Prefix warmup for OASP `ctx.fork(warm="eager")`.
+    /// - On `OminiX-ds4f-ascend`: calls native prefill-only `POST /v1/oasp/warm` (`max_tokens=0`,
+    ///   exact `chat_template_kwargs`, optional native HBM KV pin, zero wasted decode step).
+    /// - On `vLLM-Ascend`: falls back to `POST /v1/chat/completions` (`max_tokens=1`) preserving
+    ///   the request's `chat_template_kwargs` so the warmed prefix matches `task.submit`.
+    #[allow(clippy::too_many_arguments)]
     pub async fn warm_prefix_on_replica(
         &self,
         replica_idx: usize,
         model: &str,
         messages: &[ChatMessage],
+        delta_messages: Option<&[ChatMessage]>,
+        parent_engine_ctx_id: Option<&str>,
+        out_engine_ctx_id: Option<&str>,
         tools: Option<&[Tool]>,
-    ) -> Option<(u64, u64)> {
+        chat_template_kwargs: Option<&Value>,
+        pin_ttl_ms: Option<u64>,
+    ) -> Option<(u64, u64, Option<String>)> {
         let replica = self.replicas.get(replica_idx)?;
         if messages.is_empty() {
             return None;
         }
         let resolved_model = self.resolve_model(model).await;
+        let _guard = ReplicaInflightGuard::acquire(&replica.in_flight);
+        replica.total_requests.fetch_add(1, Ordering::Relaxed);
+
+        if self.backend == AscendBackendKind::OminiXDs4fAscend {
+            let mut payload = json!({
+                "model": resolved_model,
+            });
+            if let Some(cid) = out_engine_ctx_id {
+                payload["ctx_id"] = json!(cid);
+            }
+            if let (Some(pid), Some(dmsgs)) = (parent_engine_ctx_id, delta_messages) {
+                payload["parent_ctx_id"] = json!(pid);
+                payload["delta_messages"] = json!(dmsgs);
+                payload["messages"] = json!(messages);
+            } else {
+                payload["messages"] = json!(messages);
+            }
+            if let Some(t) = tools.filter(|t| !t.is_empty()) {
+                payload["tools"] = json!(t);
+            }
+            if let Some(kw) = chat_template_kwargs {
+                payload["chat_template_kwargs"] = kw.clone();
+            }
+            if let Some(ttl) = pin_ttl_ms {
+                payload["pin_ttl_ms"] = json!(ttl);
+            }
+            let url = format!("{}/v1/oasp/warm", replica.api_root());
+            let req = self.apply_auth(
+                self.client
+                    .post(url)
+                    .header(CONTENT_TYPE, "application/json")
+                    .timeout(Duration::from_secs(120))
+                    .json(&payload),
+            );
+            let resp = req.send().await.ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            let val: Value = resp.json().await.ok()?;
+            let prompt_tokens = val.get("prompt_tokens").and_then(Value::as_u64)?;
+            let cached_tokens = val.get("cached_tokens").and_then(Value::as_u64).unwrap_or(0);
+            let ctx_out = val
+                .get("ctx_id")
+                .and_then(Value::as_str)
+                .map(String::from);
+            return Some((prompt_tokens, cached_tokens, ctx_out));
+        }
+
         let mut payload = json!({
             "model": resolved_model,
             "messages": messages,
             "max_tokens": 1,
             "temperature": 0.0,
             "stream": false,
-            "chat_template_kwargs": {"thinking": false},
         });
+        if let Some(kw) = chat_template_kwargs {
+            payload["chat_template_kwargs"] = kw.clone();
+        }
         if let Some(t) = tools.filter(|t| !t.is_empty()) {
             payload["tools"] = json!(t);
         }
 
-        let _guard = ReplicaInflightGuard::acquire(&replica.in_flight);
-        replica.total_requests.fetch_add(1, Ordering::Relaxed);
         let url = format!("{}/v1/chat/completions", replica.api_root());
         let req = self.apply_auth(
             self.client
@@ -1277,10 +1408,11 @@ impl AscendClusterRouter {
             .pointer("/usage/prompt_tokens_details/cached_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        Some((prompt_tokens, cached_tokens))
+        Some((prompt_tokens, cached_tokens, None))
     }
 
-    /// Native OASP `ctx.fork` implementation backed by `ResponseStore` + vLLM-Ascend APC warmup.
+    /// Native OASP `ctx.fork` implementation backed by `ResponseStore` + native `OminiX-ds4f-ascend`
+    /// prefill-only APC warmup / KV pinning (or vLLM-Ascend fallback).
     pub async fn execute_oasp_ctx_fork(
         &self,
         state: &AppState,
@@ -1311,7 +1443,7 @@ impl AscendClusterRouter {
             .as_ref()
             .map(|a| a.messages.clone())
             .unwrap_or_default();
-        messages.extend(delta_msgs);
+        messages.extend(delta_msgs.iter().cloned());
 
         let requested_model = body
             .get("model")
@@ -1329,6 +1461,7 @@ impl AscendClusterRouter {
         let pin_ttl_ms = body
             .pointer("/x_ominix_cache/pin_ttl_ms")
             .and_then(Value::as_u64);
+        let chat_template_kwargs = build_chat_template_kwargs(body);
 
         let (rep_idx, replica) = if let Some(pid) = parent_replica_id {
             if let Some(idx) = self.replica_index_by_id(pid) {
@@ -1340,20 +1473,44 @@ impl AscendClusterRouter {
             self.select_replica(parent_anchor_id).await
         };
 
+        let parent_engine_ctx = match parent_anchor_id {
+            Some(pid) => self
+                .lookup_engine_ctx(pid)
+                .await
+                .filter(|(idx, _)| *idx == rep_idx)
+                .map(|(_, cid)| cid),
+            None => None,
+        };
+        let anchor_id = next_response_id();
+
         let est_tokens = estimate_messages_tokens(&messages) as u64;
         let prev_est = prev_anchor
             .as_ref()
             .map(|a| a.estimated_tokens as u64)
             .unwrap_or(0);
 
+        let mut warmed_engine_ctx: Option<String> = None;
         let (token_count, cached_tokens, tier) = if warm == "none" {
             (est_tokens, prev_est.min(est_tokens), "cold".to_string())
         } else if warm == "eager" && !messages.is_empty() {
             match self
-                .warm_prefix_on_replica(rep_idx, &model, &messages, tools.as_deref())
+                .warm_prefix_on_replica(
+                    rep_idx,
+                    &model,
+                    &messages,
+                    Some(&delta_msgs),
+                    parent_engine_ctx.as_deref(),
+                    Some(&anchor_id),
+                    tools.as_deref(),
+                    chat_template_kwargs.as_ref(),
+                    pin_ttl_ms,
+                )
                 .await
             {
-                Some((pt, ct)) => (pt, ct, "l1".to_string()),
+                Some((pt, ct, ecid)) => {
+                    warmed_engine_ctx = ecid;
+                    (pt, ct, "l1".to_string())
+                }
                 None => (est_tokens, prev_est.min(est_tokens), "l1".to_string()),
             }
         } else {
@@ -1364,8 +1521,10 @@ impl AscendClusterRouter {
             )
         };
 
-        let anchor_id = next_response_id();
         self.bind_affinity(&anchor_id, rep_idx).await;
+        if let Some(ecid) = warmed_engine_ctx {
+            self.bind_engine_ctx(&anchor_id, rep_idx, ecid).await;
+        }
         {
             let mut st = state.response_store.write().await;
             st.insert(ResponseAnchor {
@@ -1426,14 +1585,23 @@ impl AscendClusterRouter {
                     st.pin(&resp_id, ttl);
                 }
             }
-            let _ = self
+            if let Some((_, _, Some(ecid))) = self
                 .warm_prefix_on_replica(
                     prepared.replica_idx,
                     &prepared.model,
                     &prepared.messages,
+                    Some(&prepared.delta_messages),
+                    None,
+                    Some(&resp_id),
                     prepared.tools.as_deref(),
+                    prepared.chat_payload.get("chat_template_kwargs"),
+                    prepared.pin_ttl_ms,
                 )
-                .await;
+                .await
+            {
+                self.bind_engine_ctx(&resp_id, prepared.replica_idx, ecid)
+                    .await;
+            }
             let mut usage = json!({
                 "input_tokens": est,
                 "output_tokens": 0,
@@ -1650,9 +1818,71 @@ impl AscendClusterRouter {
         replica.total_requests.fetch_add(1, Ordering::Relaxed);
         state.active_responses.fetch_add(1, Ordering::Relaxed);
 
-        let url = format!("{}/v1/chat/completions", replica.api_root());
-        let resp_res = self
-            .apply_auth(
+        let resp_id = next_response_id();
+        let use_native_oasp = self.backend == AscendBackendKind::OminiXDs4fAscend;
+
+        let resp_res = if use_native_oasp {
+            let parent_engine_ctx = match prepared
+                .prev_anchor_id
+                .as_deref()
+                .or(parent_ctx_id.as_deref())
+            {
+                Some(pid) => self
+                    .lookup_engine_ctx(pid)
+                    .await
+                    .filter(|(idx, _)| *idx == prepared.replica_idx)
+                    .map(|(_, cid)| cid),
+                None => None,
+            };
+            let url = format!("{}/v1/oasp/chat", replica.api_root());
+            let mut native_payload = prepared.chat_payload.clone();
+            native_payload["ctx_id"] = json!(&resp_id);
+            native_payload["pin_on_tool_calls_ttl_ms"] = json!(60_000u64);
+            if let Some(ttl) = prepared.pin_ttl_ms {
+                native_payload["pin_ttl_ms"] = json!(ttl);
+            }
+            if let Some(ref pec) = parent_engine_ctx {
+                // Zero-retransmission delta continuation: only send new delta messages to engine!
+                if let Some(obj) = native_payload.as_object_mut() {
+                    obj.remove("messages");
+                }
+                native_payload["parent_ctx_id"] = json!(pec);
+                native_payload["delta_messages"] = json!(&prepared.delta_messages);
+            }
+            let first_res = self
+                .apply_auth(
+                    self.client
+                        .post(&url)
+                        .header(CONTENT_TYPE, "application/json")
+                        .header(ACCEPT, "text/event-stream")
+                        .json(&native_payload),
+                )
+                .send()
+                .await;
+            match first_res {
+                Ok(r) if r.status().as_u16() == 409 && parent_engine_ctx.is_some() => {
+                    // Engine restarted or evicted context store -> transparent full-history retry!
+                    let mut fallback = prepared.chat_payload.clone();
+                    fallback["ctx_id"] = json!(&resp_id);
+                    fallback["pin_on_tool_calls_ttl_ms"] = json!(60_000u64);
+                    if let Some(ttl) = prepared.pin_ttl_ms {
+                        fallback["pin_ttl_ms"] = json!(ttl);
+                    }
+                    self.apply_auth(
+                        self.client
+                            .post(&url)
+                            .header(CONTENT_TYPE, "application/json")
+                            .header(ACCEPT, "text/event-stream")
+                            .json(&fallback),
+                    )
+                    .send()
+                    .await
+                }
+                other => other,
+            }
+        } else {
+            let url = format!("{}/v1/chat/completions", replica.api_root());
+            self.apply_auth(
                 self.client
                     .post(url)
                     .header(CONTENT_TYPE, "application/json")
@@ -1660,7 +1890,8 @@ impl AscendClusterRouter {
                     .json(&prepared.chat_payload),
             )
             .send()
-            .await;
+            .await
+        };
 
         let up_resp = match resp_res {
             Ok(r) if r.status().is_success() => r,
@@ -1697,6 +1928,12 @@ impl AscendClusterRouter {
                 return;
             }
         };
+
+        let returned_engine_ctx_id = up_resp
+            .headers()
+            .get("x-ominix-ctx-id")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
 
         let mut stream = up_resp.bytes_stream();
         let mut buf = String::new();
@@ -1903,7 +2140,6 @@ impl AscendClusterRouter {
             }
         }
 
-        let resp_id = next_response_id();
         let (output, assistant_msg, _, status) = build_responses_output_items(
             &resp_id,
             &acc_reasoning,
@@ -1985,6 +2221,12 @@ impl AscendClusterRouter {
 
             let cid = format!("ctx_{}", next_call_seq());
             self.bind_affinity(&cid, prepared.replica_idx).await;
+            if use_native_oasp {
+                let ecid = returned_engine_ctx_id.unwrap_or_else(|| resp_id.clone());
+                self.bind_engine_ctx(&resp_id, prepared.replica_idx, ecid.clone())
+                    .await;
+                self.bind_engine_ctx(&cid, prepared.replica_idx, ecid).await;
+            }
             let mut contexts = state.oasp_runtime.contexts.write().await;
             if let Some(ref pid) = parent_ctx_id {
                 if let Some(p) = contexts.get_mut(pid) {
@@ -2079,7 +2321,7 @@ impl AscendClusterRouter {
             .as_ref()
             .map(|a| a.messages.clone())
             .unwrap_or_default();
-        messages.extend(delta_msgs);
+        messages.extend(delta_msgs.iter().cloned());
         if messages.is_empty() {
             return Err((400, "input is required".to_string()));
         }
@@ -2146,32 +2388,8 @@ impl AscendClusterRouter {
         if let Some(tc) = tool_choice {
             chat_payload["tool_choice"] = tc;
         }
-        // Map OASP `reasoning.effort` -> DeepSeek-V4.1-Flash / vLLM `chat_template_kwargs`.
-        // Note: vLLM's `deepseek_v41` tokenizer accepts "none", "low", "high", "xhigh", "max",
-        // or integer 1..=100 (NOT "medium"), so map "medium" -> 50.
-        if let Some(effort_val) = body.pointer("/reasoning/effort") {
-            if let Some(n) = effort_val.as_u64() {
-                if (1..=100).contains(&n) {
-                    chat_payload["chat_template_kwargs"] =
-                        json!({"thinking": true, "reasoning_effort": n});
-                }
-            } else if let Some(effort) = effort_val.as_str() {
-                match effort.to_ascii_lowercase().as_str() {
-                    "none" | "off" => {
-                        chat_payload["chat_template_kwargs"] =
-                            json!({"thinking": false, "reasoning_effort": "none"});
-                    }
-                    "medium" => {
-                        chat_payload["chat_template_kwargs"] =
-                            json!({"thinking": true, "reasoning_effort": 50});
-                    }
-                    eff @ ("low" | "high" | "xhigh" | "max") => {
-                        chat_payload["chat_template_kwargs"] =
-                            json!({"thinking": true, "reasoning_effort": eff});
-                    }
-                    _ => {}
-                }
-            }
+        if let Some(kw) = build_chat_template_kwargs(body) {
+            chat_payload["chat_template_kwargs"] = kw;
         }
 
         let warm_only = body.get("generate").and_then(Value::as_bool) == Some(false);
@@ -2188,6 +2406,8 @@ impl AscendClusterRouter {
         Ok(PreparedTurn {
             replica_idx,
             model,
+            prev_anchor_id: prev_id_opt.map(String::from),
+            delta_messages: delta_msgs,
             messages,
             tools,
             temperature,
@@ -2201,9 +2421,35 @@ impl AscendClusterRouter {
     }
 }
 
+/// Map OASP `reasoning.effort` -> DeepSeek-V4.1-Flash / vLLM `chat_template_kwargs`.
+fn build_chat_template_kwargs(body: &Value) -> Option<Value> {
+    let effort_val = body.pointer("/reasoning/effort")?;
+    if let Some(n) = effort_val.as_u64() {
+        if (1..=100).contains(&n) {
+            return Some(json!({"thinking": true, "reasoning_effort": n}));
+        }
+    } else if let Some(effort) = effort_val.as_str() {
+        match effort.to_ascii_lowercase().as_str() {
+            "none" | "off" => {
+                return Some(json!({"thinking": false, "reasoning_effort": "none"}));
+            }
+            "medium" => {
+                return Some(json!({"thinking": true, "reasoning_effort": 50}));
+            }
+            eff @ ("low" | "high" | "xhigh" | "max") => {
+                return Some(json!({"thinking": true, "reasoning_effort": eff}));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 struct PreparedTurn {
     replica_idx: usize,
     model: String,
+    prev_anchor_id: Option<String>,
+    delta_messages: Vec<ChatMessage>,
     messages: Vec<ChatMessage>,
     tools: Option<Vec<Tool>>,
     temperature: Option<f32>,

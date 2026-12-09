@@ -952,8 +952,12 @@ pub async fn handle_oasp_frame(
                     let anchor_id = rec.anchor_id.clone();
                     let replica_id = rec.replica_id.clone();
                     drop(contexts);
-                    if let Some(aid) = anchor_id {
-                        state.response_store.write().await.pin(&aid, ttl_ms);
+                    if let Some(aid) = anchor_id.as_deref() {
+                        state.response_store.write().await.pin(aid, ttl_ms);
+                    }
+                    if let Some(ascend) = state.ascend_cluster.as_ref() {
+                        let pin_key = anchor_id.as_deref().unwrap_or(ctx_id);
+                        ascend.pin_engine_ctx(pin_key, ttl_ms).await;
                     }
                     if let Some(cluster) = state.cluster.as_ref() {
                         cluster
@@ -982,8 +986,12 @@ pub async fn handle_oasp_frame(
                     rec.pinned_until_ms = None;
                     let anchor_id = rec.anchor_id.clone();
                     drop(contexts);
-                    if let Some(aid) = anchor_id {
-                        state.response_store.write().await.unpin(&aid);
+                    if let Some(aid) = anchor_id.as_deref() {
+                        state.response_store.write().await.unpin(aid);
+                    }
+                    if let Some(ascend) = state.ascend_cluster.as_ref() {
+                        let pin_key = anchor_id.as_deref().unwrap_or(ctx_id);
+                        ascend.unpin_engine_ctx(pin_key, false).await;
                     }
                     if let Some(cluster) = state.cluster.as_ref() {
                         cluster.remove_ctx_pin(ctx_id).await;
@@ -1029,8 +1037,31 @@ pub async fn handle_oasp_frame(
                 }
                 let cur_tier = rec.tier.clone();
                 let replica_id = rec.replica_id.clone();
+                let anchor_id = rec.anchor_id.clone();
                 let token_count = rec.token_count;
+                let eta_ms = params
+                    .get("eta_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(60_000)
+                    .clamp(15_000, 120_000);
                 drop(contexts);
+                // Propagate OASP lifecycle hint directly to native `OminiX-ds4f-ascend` KV cache (non-blocking)
+                if let Some(ascend) = state.ascend_cluster.clone() {
+                    let key = anchor_id.unwrap_or_else(|| ctx_id.to_string());
+                    match hint_state {
+                        "tool_wait" | "prefetch" | "active" => {
+                            tokio::spawn(async move {
+                                let _ = ascend.pin_engine_ctx(&key, eta_ms).await;
+                            });
+                        }
+                        "cold" => {
+                            tokio::spawn(async move {
+                                let _ = ascend.unpin_engine_ctx(&key, false).await;
+                            });
+                        }
+                        _ => {}
+                    }
+                }
                 if prev_tier != cur_tier {
                     let notif = json!({
                         "jsonrpc": "2.0",
@@ -1116,8 +1147,16 @@ pub async fn handle_oasp_frame(
                                 cluster.remove_ctx_pin(did).await;
                             }
                         }
+                        if let Some(ascend) = st.ascend_cluster.as_ref() {
+                            for did in &dropped_ids {
+                                ascend.unpin_engine_ctx(did, true).await;
+                            }
+                        }
                         for (aid, rid) in anchors {
                             st.response_store.write().await.remove(&aid);
+                            if let Some(ascend) = st.ascend_cluster.as_ref() {
+                                ascend.unpin_engine_ctx(&aid, true).await;
+                            }
                             if let Some(cluster) = st.cluster.as_ref() {
                                 if let Some(up) = cluster.upstream_for_replica(&rid).await {
                                     let _ = up.delete_id(&aid).await;
@@ -2076,6 +2115,9 @@ async fn handle_task_submit(
     }
     if let Some(bounds) = params.pointer("/cache/semantic_boundaries") {
         body["x_ominix_cache"]["semantic_boundaries"] = bounds.clone();
+    }
+    if let Some(ttl) = params.pointer("/cache/pin_ttl_ms").and_then(Value::as_u64) {
+        body["x_ominix_cache"]["pin_ttl_ms"] = json!(ttl);
     }
     if let Some(gen) = params.get("generation") {
         for key in [
