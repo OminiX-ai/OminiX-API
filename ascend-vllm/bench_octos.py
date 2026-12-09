@@ -679,7 +679,7 @@ async def run_one_task(
     timeout_s: int,
     run_root: Path,
 ) -> dict[str, Any]:
-    task_dir = run_root / task["id"]
+    task_dir = run_root / task.get("run_id", task["id"])
     repo_dir = task_dir / "repo"
     data_dir = task_dir / "octos-home"
     repo_dir.mkdir(parents=True, exist_ok=True)
@@ -813,7 +813,11 @@ async def run_suite(args: argparse.Namespace) -> dict[str, Any]:
     run_root = Path(args.work_dir) if args.work_dir else Path(tempfile.mkdtemp(prefix="octos_bench_"))
     run_root.mkdir(parents=True, exist_ok=True)
 
-    selected = TASKS[: args.num_tasks]
+    selected = []
+    for idx in range(args.num_tasks):
+        t = dict(TASKS[idx % len(TASKS)])
+        t["run_id"] = f"{t['id']}__r{idx // len(TASKS) + 1}" if args.num_tasks > len(TASKS) else t["id"]
+        selected.append(t)
     state_before = fetch_json(args.state_url) if args.state_url else None
 
     sem = asyncio.Semaphore(args.concurrency)
