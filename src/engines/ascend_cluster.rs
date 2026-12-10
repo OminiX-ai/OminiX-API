@@ -1897,15 +1897,18 @@ impl AscendClusterRouter {
             Ok(r) if r.status().is_success() => r,
             Ok(r) => {
                 let status = r.status().as_u16();
-                let msg = r.text().await.unwrap_or_default();
+                let raw_msg = r.text().await.unwrap_or_default();
+                let (err_code, err_msg) = parse_upstream_error(&raw_msg);
                 state.active_responses.fetch_sub(1, Ordering::Relaxed);
-                state
-                    .oasp_runtime
-                    .emit_task_event(
-                        task_id,
-                        json!({"type": "task.failed", "status": status, "message": msg}),
-                    )
-                    .await;
+                let mut ev = json!({
+                    "type": "task.failed",
+                    "status": status,
+                    "message": err_msg,
+                });
+                if let Some(code) = err_code {
+                    ev["code"] = json!(code);
+                }
+                state.oasp_runtime.emit_task_event(task_id, ev).await;
                 state
                     .oasp_runtime
                     .on_task_terminal(state, task_id, "failed")
@@ -2421,6 +2424,44 @@ impl AscendClusterRouter {
     }
 }
 
+/// Extract structured `(error.code, error.message)` from an upstream JSON error body,
+/// normalizing context-length overflow errors to `"context_length_exceeded"` so OASP clients
+/// trigger semantic compaction instead of misclassifying as `provider_unavailable`.
+fn parse_upstream_error(raw_msg: &str) -> (Option<String>, String) {
+    let parsed_err = serde_json::from_str::<Value>(raw_msg).ok();
+    let err_code = parsed_err
+        .as_ref()
+        .and_then(|v| v.pointer("/error/code").and_then(Value::as_str))
+        .map(String::from)
+        .or_else(|| {
+            let low = raw_msg.to_ascii_lowercase();
+            if low.contains("context_length")
+                || low.contains("maximum context length")
+                || low.contains("invalid prompt length")
+            {
+                Some("context_length_exceeded".to_string())
+            } else {
+                None
+            }
+        });
+    let err_msg = parsed_err
+        .as_ref()
+        .and_then(|v| v.pointer("/error/message").and_then(Value::as_str))
+        .map(|m| {
+            if let Some(ref code) = err_code {
+                if !m.contains(code) {
+                    format!("{m} ({code})")
+                } else {
+                    m.to_string()
+                }
+            } else {
+                m.to_string()
+            }
+        })
+        .unwrap_or_else(|| raw_msg.to_string());
+    (err_code, err_msg)
+}
+
 /// Map OASP `reasoning.effort` -> DeepSeek-V4.1-Flash / vLLM `chat_template_kwargs`.
 fn build_chat_template_kwargs(body: &Value) -> Option<Value> {
     let effort_val = body.pointer("/reasoning/effort")?;
@@ -2845,5 +2886,19 @@ vllm:prefix_cache_queries_total{engine="0"} 10000.0
         assert!(router.routes_model("dsv41-ascend"));
         // Option C: DS4F-MLX model falls through to ResponsesUpstream
         assert!(!router.routes_model("dsv41-mlx"));
+    }
+
+    #[test]
+    fn parses_upstream_context_length_exceeded_error_cleanly() {
+        let std_json = r#"{"error":{"message":"This model's maximum context length is 79744 tokens. However, you requested 84896 tokens.","type":"invalid_request_error","code":"context_length_exceeded"}}"#;
+        let (code, msg) = parse_upstream_error(std_json);
+        assert_eq!(code.as_deref(), Some("context_length_exceeded"));
+        assert!(msg.contains("maximum context length is 79744"));
+        assert!(msg.contains("context_length_exceeded"));
+
+        let legacy_json = r#"{"error":{"message":"Invalid prompt length 79850 (max 79744)"}}"#;
+        let (code2, msg2) = parse_upstream_error(legacy_json);
+        assert_eq!(code2.as_deref(), Some("context_length_exceeded"));
+        assert!(msg2.contains("context_length_exceeded"));
     }
 }

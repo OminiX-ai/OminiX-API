@@ -96,6 +96,27 @@ Self-contained `taskflow` coding suite ([bench_octos.py](bench_octos.py), stdlib
 - **Out-of-the-box `octos 2.1.0` CLI²:** stock `octos` strips `reasoning_effort` on custom OpenAI URLs (`!url.contains("api.deepseek.com")`), falling back to DeepSeek-V4.1's `high` default (`115.74 s` vs. OASP's `67.59 s` — **`1.71×` faster** via OASP's portable `generation.reasoning_effort`).
 - **Note on `vLLM-Ascend` OpenAI³:** in the Dec 5 `vLLM-Ascend` OpenAI runs (`--model dsv41`), the same client-side `reasoning_effort` stripping caused `effort=high` and a `240 s` timeout on `t5_fix_cycles`; per-task decode speed on the other 7 tasks was equal (`50.8–55.4 tok/s` OpenAI vs. `50.0–55.4 tok/s` OASP). Comparing matched `effort=low` OASP across engines, **OminiX Pure-Rust v6 Native OASP is `1.85×` faster wall (`67.59 s` vs. `125.08 s`) and `1.80×` higher tok/s (`444.7` vs. `246.5`) than `vLLM-Ascend`**.
 
+### 3. Full 87-Task Harbor Terminal-Bench 2.1 A/B (`ominix-api` OpenAI HTTP vs. Native OASP WS)
+
+Full 87 non-QEMU Terminal-Bench 2.1 back-to-back A/B (`STAMP=20261209-1602`, Harbor 0.24, `octos 2.1.0`, `N=4`, strictly matched `effort=low` on `hz01 8×910B1`, `0` engine errors, `0` leaked KV blocks after `2,246` pins). Raw per-trial CSVs: [tb21_native_oasp_low_20261209.csv](benchmarks/tb21_native_oasp_low_20261209.csv) · [tb21_openai_matched_low_20261209.csv](benchmarks/tb21_openai_matched_low_20261209.csv).
+
+| Metric | Dec 7 Pre-Native OASP | **Matched OpenAI HTTP** (`custom/grok-4-dsv41`, `low`) | **Native OASP WS + HBM Pin** (`oasp/DeepSeek-V4.1-Flash`, `low`) | **Native OASP vs. Matched OpenAI** |
+| :--- | :---: | :---: | :---: | :---: |
+| **Pass rate (all 87 / clean 80)**⁴ | `50/87` (`57.5%`) / — | `49/87` (`56.3%`) / `47/80` (`58.8%`) | **`51/87` (`58.6%`) / `51/80` (`63.8%`)** | **`+2` (`+2.3 pp`) / `+4` (`+5.0 pp`)** |
+| **Wall clock (`N=4`)** | `4h 30m 51s` | `4h 19m 57s` | **`3h 23m 53s`** | **`1.275×` faster (`-56m 04s`)** |
+| **Median agent time (all / clean 80)** | `357.8 s` / — | `335.7 s` / `270.0 s` | **`181.0 s` / `165.3 s`** | **`1.85×` / `1.63×` faster** |
+| **Sum agent time (all / clean 80)** | `57,148 s` / — | `53,091 s` / `41,060 s` | **`39,673 s` / `34,364 s`** | **`1.34×` / `1.20×` faster** |
+| **Total LLM calls / output tokens** | `2,126` / `2.66M` | `2,321` / `3.31M` | **`1,835` / `2.04M`** | **`-20.9%` calls / `-38.3%` out tok** |
+| **Decode tok/s (med, `out≥500, uncached<2K`)** | `92.2 tok/s` | `100.3 tok/s` | **`107.4 tok/s`** | **`+7.1%` (`+16.5%` vs Dec 7)** |
+| **Per-trial cache hit (med) / overall** | `90.0%` / `82.8%` | `93.8%` / `90.1%` | **`94.4%`** / `80.5%`⁵ | `+0.7 pp` med / `-9.6 pp` overall⁵ |
+| **Timeouts / infra errors** | `15` / `0` | `17` / `1` (apt) | **`9` / `0`**⁶ | `-47%` (`8` vs `12` on clean 80) |
+
+- **Why Native OASP won:** Retaining DeepSeek-V4.1 interleaved `reasoning_content` across tool turns inside `OaspEngineCtxStore` (`Δprompt/prev_out = 1.03` vs. `0.18` on OpenAI) cut redundant reasoning across multi-step tasks (`-17%` calls, `-31%` output tokens, `+5.0 pp` pass rate, and `1.63×` faster median agent runtime on the clean 80-task paired set⁴).
+- **Two real bugs surfaced and fixed immediately after this run:**
+  - ⁵ `preferred_dp` same-DP collision trap (`scheduler.rs` in `OminiX-ds4f-ascend`): now requires exclusive prefix residency or free KV headroom before staying sticky, eliminating same-DP ping-pong eviction on concurrent `60K+` contexts.
+  - ⁶ `>79,744`-token `reasoning_content` overflow & missing `context_length_exceeded` error code (caused `6` early OASP exits, costing `2` passable tasks and shaving `~29.6 min` off raw wall time): now fixed via oldest-first historical `reasoning_content` pruning in `dsv41-ascend-serve` plus structured `"code": "context_length_exceeded"` propagation through `OminiX-API` `task.failed`.
+- ⁴ Clean 80-task paired subset excludes `1` OpenAI `apt-get` setup error (`bn-fit-modify`) and the `6` OASP `>79,744` overflow trials.
+
 ### Reproduce Both Benchmarks
 
 ```bash
