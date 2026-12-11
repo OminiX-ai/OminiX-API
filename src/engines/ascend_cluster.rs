@@ -1899,14 +1899,20 @@ impl AscendClusterRouter {
                 let status = r.status().as_u16();
                 let raw_msg = r.text().await.unwrap_or_default();
                 let (err_code, err_msg) = parse_upstream_error(&raw_msg);
+                let rpc_code: i32 = match err_code.as_deref() {
+                    Some("context_length_exceeded") => -32015,
+                    _ => -32000,
+                };
                 state.active_responses.fetch_sub(1, Ordering::Relaxed);
                 let mut ev = json!({
                     "type": "task.failed",
                     "status": status,
+                    "code": rpc_code,
                     "message": err_msg,
                 });
                 if let Some(code) = err_code {
-                    ev["code"] = json!(code);
+                    ev["error_code"] = json!(&code);
+                    ev["reason"] = json!(code);
                 }
                 state.oasp_runtime.emit_task_event(task_id, ev).await;
                 state

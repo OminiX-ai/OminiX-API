@@ -2386,7 +2386,9 @@ async fn handle_task_submit(
                                 json!({
                                     "type": "task.failed",
                                     "status": err.http_status(),
-                                    "code": err.error_code(),
+                                    "code": -32000,
+                                    "error_code": err.error_code(),
+                                    "reason": err.error_code(),
                                     "message": err.to_string(),
                                 }),
                             )
