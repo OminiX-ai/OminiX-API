@@ -1641,6 +1641,7 @@ mod tests {
                                 message: ChatMessage {
                                     role: "assistant".into(),
                                     content: None,
+                                    reasoning_content: None,
                                     tool_calls: Some(vec![ToolCall {
                                         id: "call_metric_1".into(),
                                         call_type: "function".into(),
@@ -1678,6 +1679,7 @@ mod tests {
                                 message: ChatMessage {
                                     role: "assistant".into(),
                                     content: Some(MessageContent::Text("Q4 ARR is $42.5M.".into())),
+                                    reasoning_content: None,
                                     tool_calls: None,
                                     tool_call_id: None,
                                 },

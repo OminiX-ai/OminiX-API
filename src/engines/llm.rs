@@ -397,6 +397,7 @@ impl LlmEngine {
                 message: ChatMessage {
                     role: "assistant".to_string(),
                     content: if content.is_empty() { None } else { Some(crate::types::MessageContent::Text(content)) },
+                    reasoning_content: None,
                     tool_calls: if tool_calls.is_empty() { None } else { Some(tool_calls) },
                     tool_call_id: None,
                 },

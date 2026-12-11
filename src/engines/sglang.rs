@@ -944,6 +944,7 @@ impl WorkerAccumulator {
                 message: ChatMessage {
                     role: "assistant".to_string(),
                     content: Some(MessageContent::Text(self.text)),
+                    reasoning_content: None,
                     tool_calls: None,
                     tool_call_id: None,
                 },
@@ -1382,6 +1383,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: "user".to_string(),
                 content: Some(MessageContent::Text("translate this".to_string())),
+                reasoning_content: None,
                 tool_calls: None,
                 tool_call_id: None,
             }],

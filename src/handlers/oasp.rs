@@ -3373,6 +3373,7 @@ mod tests {
                                 message: ChatMessage {
                                     role: "assistant".into(),
                                     content: Some(MessageContent::Text(format!("reply:{last}"))),
+                                    reasoning_content: None,
                                     tool_calls: None,
                                     tool_call_id: None,
                                 },

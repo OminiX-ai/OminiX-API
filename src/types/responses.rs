@@ -164,6 +164,7 @@ pub fn responses_input_to_messages(
         out.push(ChatMessage {
             role: "system".to_string(),
             content: Some(MessageContent::Text(inst.to_string())),
+            reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
         });
@@ -177,15 +178,19 @@ pub fn responses_input_to_messages(
         Value::String(s) => out.push(ChatMessage {
             role: "user".to_string(),
             content: Some(MessageContent::Text(s.clone())),
+            reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
         }),
         Value::Array(items) => {
+            let mut pending_reasoning: Option<String> = None;
             for item in items {
                 if let Some(s) = item.as_str() {
+                    pending_reasoning = None;
                     out.push(ChatMessage {
                         role: "user".to_string(),
                         content: Some(MessageContent::Text(s.to_string())),
+                        reasoning_content: None,
                         tool_calls: None,
                         tool_call_id: None,
                     });
@@ -217,17 +222,22 @@ pub fn responses_input_to_messages(
                         };
                         if out.last().is_some_and(|m| m.role == "assistant") {
                             let last = out.last_mut().unwrap();
+                            if last.reasoning_content.is_none() {
+                                last.reasoning_content = pending_reasoning.take();
+                            }
                             last.tool_calls.get_or_insert_with(Vec::new).push(tc);
                         } else {
                             out.push(ChatMessage {
                                 role: "assistant".to_string(),
                                 content: None,
+                                reasoning_content: pending_reasoning.take(),
                                 tool_calls: Some(vec![tc]),
                                 tool_call_id: None,
                             });
                         }
                     }
                     "function_call_output" => {
+                        pending_reasoning = None;
                         let call_id = item
                             .get("call_id")
                             .and_then(Value::as_str)
@@ -241,13 +251,29 @@ pub fn responses_input_to_messages(
                         out.push(ChatMessage {
                             role: "tool".to_string(),
                             content: Some(MessageContent::Text(output_text)),
+                            reasoning_content: None,
                             tool_calls: None,
                             tool_call_id: Some(call_id),
                         });
                     }
                     "reasoning" => {
-                        // Reasoning input items are accepted for schema compatibility;
-                        // local ChatMessage backends omit re-injecting prior CoT text.
+                        let r_text = extract_message_content(item.get("content"))
+                            .and_then(|mc| match mc {
+                                MessageContent::Text(s) if !s.is_empty() => Some(s),
+                                _ => None,
+                            })
+                            .or_else(|| {
+                                item.get("text")
+                                    .and_then(Value::as_str)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                            });
+                        if let Some(txt) = r_text {
+                            match pending_reasoning.as_mut() {
+                                Some(acc) => acc.push_str(&txt),
+                                None => pending_reasoning = Some(txt),
+                            }
+                        }
                     }
                     _ => {
                         let raw_role = item
@@ -260,6 +286,18 @@ pub fn responses_input_to_messages(
                             raw_role.to_string()
                         };
                         let content = extract_message_content(item.get("content"));
+                        let explicit_reasoning = item
+                            .get("reasoning_content")
+                            .or_else(|| item.get("reasoning"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let reasoning_content = if role == "assistant" {
+                            explicit_reasoning.or_else(|| pending_reasoning.take())
+                        } else {
+                            pending_reasoning = None;
+                            None
+                        };
                         let tool_calls = item
                             .get("tool_calls")
                             .and_then(|v| serde_json::from_value::<Vec<ToolCall>>(v.clone()).ok());
@@ -270,6 +308,7 @@ pub fn responses_input_to_messages(
                         out.push(ChatMessage {
                             role,
                             content,
+                            reasoning_content,
                             tool_calls,
                             tool_call_id,
                         });
@@ -501,5 +540,30 @@ mod tests {
         let cp = select_semantic_checkpoint(&body, 5000, 4200).unwrap();
         assert_eq!(cp["restored_boundary_id"], json!("b_deck"));
         assert_eq!(cp["re_prefill_tokens"], json!(800));
+    }
+
+    #[test]
+    fn responses_input_preserves_reasoning_items_on_assistant_messages() {
+        let input = json!([
+            {"role": "user", "content": "Inspect disk"},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Need to run df -h."}]},
+            {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "bash", "arguments": "{\"cmd\":\"df -h\"}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": "50%"},
+            {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Half full."}]},
+            {"role": "assistant", "content": "Disk is 50% used."}
+        ]);
+        let msgs = responses_input_to_messages(Some(&input), None).unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[1].role, "assistant");
+        assert_eq!(msgs[1].reasoning_content.as_deref(), Some("Need to run df -h."));
+        assert_eq!(msgs[1].tool_calls.as_ref().unwrap().len(), 1);
+        assert_eq!(msgs[2].role, "tool");
+        assert_eq!(msgs[2].reasoning_content, None);
+        assert_eq!(msgs[3].role, "assistant");
+        assert_eq!(msgs[3].reasoning_content.as_deref(), Some("Half full."));
+        assert_eq!(
+            msgs[3].content.as_ref().map(|c| c.as_text()),
+            Some("Disk is 50% used.")
+        );
     }
 }

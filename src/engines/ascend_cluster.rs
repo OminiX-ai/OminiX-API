@@ -71,6 +71,7 @@ fn estimate_messages_tokens(messages: &[ChatMessage]) -> u32 {
                 .as_ref()
                 .map(|c| c.as_text().len())
                 .unwrap_or(0)
+                + m.reasoning_content.as_ref().map(|r| r.len()).unwrap_or(0)
                 + m.tool_calls
                     .as_ref()
                     .map(|tcs| {
@@ -2561,10 +2562,11 @@ fn build_responses_output_items(
         ));
     }
 
-    let assistant_msg = if !text.is_empty() || !tool_calls.is_empty() {
+    let assistant_msg = if !reasoning.is_empty() || !text.is_empty() || !tool_calls.is_empty() {
         Some(ChatMessage {
             role: "assistant".to_string(),
             content: (!text.is_empty()).then(|| MessageContent::Text(text.to_string())),
+            reasoning_content: (!reasoning.is_empty()).then(|| reasoning.to_string()),
             tool_calls: (!tool_calls.is_empty()).then(|| tool_calls.to_vec()),
             tool_call_id: None,
         })
