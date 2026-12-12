@@ -1901,7 +1901,8 @@ impl AscendClusterRouter {
                 let raw_msg = r.text().await.unwrap_or_default();
                 let (err_code, err_msg) = parse_upstream_error(&raw_msg);
                 let rpc_code: i32 = match err_code.as_deref() {
-                    Some("context_length_exceeded") => -32015,
+                    // Canonical OASP-SPEC-1.0-DRAFT §13 `context_window_exceeded` (-32022)
+                    Some("context_length_exceeded" | "context_window_exceeded") => -32022,
                     _ => -32000,
                 };
                 state.active_responses.fetch_sub(1, Ordering::Relaxed);
