@@ -584,7 +584,16 @@ impl OaspRuntime {
                     None
                 }
             };
-            if let (Some(cluster), Some(rid)) = (state.cluster.as_ref(), replica_id.as_deref()) {
+            if let Some(ascend) = state.ascend_cluster.as_ref().filter(|c| {
+                replica_id
+                    .as_deref()
+                    .is_some_and(|rid| c.replica_index_by_id(rid).is_some())
+                    || (state.cluster.is_none() && state.responses_upstream.is_none())
+            }) {
+                let _ = ascend
+                    .reprioritize_task(replica_id.as_deref(), &straggler_id, promoted_prio, Some("interactive"))
+                    .await;
+            } else if let (Some(cluster), Some(rid)) = (state.cluster.as_ref(), replica_id.as_deref()) {
                 if let Some(up) = cluster.upstream_for_replica(rid).await {
                     let _ = up
                         .reprioritize_task(&straggler_id, promoted_prio, Some("interactive"))
@@ -1436,7 +1445,16 @@ pub async fn handle_oasp_frame(
                     return;
                 }
             };
-            if let (Some(cluster), Some(rid)) = (state.cluster.as_ref(), replica_id.as_deref()) {
+            if let Some(ascend) = state.ascend_cluster.as_ref().filter(|c| {
+                replica_id
+                    .as_deref()
+                    .is_some_and(|rid| c.replica_index_by_id(rid).is_some())
+                    || (state.cluster.is_none() && state.responses_upstream.is_none())
+            }) {
+                let _ = ascend
+                    .reprioritize_task(replica_id.as_deref(), &tid, eff_prio, Some(&eff_class))
+                    .await;
+            } else if let (Some(cluster), Some(rid)) = (state.cluster.as_ref(), replica_id.as_deref()) {
                 if let Some(up) = cluster.upstream_for_replica(rid).await {
                     let _ = up.reprioritize_task(&tid, eff_prio, Some(&eff_class)).await;
                 }
@@ -2266,6 +2284,9 @@ async fn handle_task_submit(
             .filter(|c| c.routes_model(&model_exec))
             .cloned()
         {
+            if let Some(rec) = st_exec.oasp_runtime.tasks.write().await.get_mut(&tid_exec) {
+                rec.replica_id = Some(replica_exec.clone());
+            }
             cluster
                 .run_oasp_task_streaming(
                     &st_exec,
@@ -3948,6 +3969,128 @@ mod tests {
             h.abort();
         }
         agent_task.abort();
+        worker.abort();
+    }
+
+    #[tokio::test]
+    async fn oasp_unsealed_all_group_supports_multiturn_agent_race_and_early_cancel() {
+        let (tx, mut rx) = mpsc::channel::<InferenceRequest>(32);
+        let worker = tokio::spawn(async move {
+            while let Some(req) = rx.recv().await {
+                if let InferenceRequest::Chat {
+                    request,
+                    response_tx,
+                } = req
+                {
+                    tokio::spawn(async move {
+                        let prompt = request
+                            .messages
+                            .last()
+                            .and_then(|m| m.content.as_ref())
+                            .map(|c| c.as_text().to_string())
+                            .unwrap_or_default();
+                        if prompt.contains("SLOW_AGENT") {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        let _ = response_tx.send(Ok(ChatCompletionResponse {
+                            id: "chatcmpl-race".into(),
+                            object: "chat.completion".into(),
+                            created: 1,
+                            model: request.model,
+                            choices: vec![ChatChoice {
+                                index: 0,
+                                message: ChatMessage {
+                                    role: "assistant".into(),
+                                    content: Some(MessageContent::Text(format!("OK:{prompt}"))),
+                                    reasoning_content: None,
+                                    tool_calls: None,
+                                    tool_call_id: None,
+                                },
+                                finish_reason: "stop".into(),
+                            }],
+                            usage: ChatUsage {
+                                prompt_tokens: 12,
+                                completion_tokens: 4,
+                                total_tokens: 16,
+                            },
+                        }));
+                    });
+                }
+            }
+        });
+
+        let state = test_state(tx, 16);
+        let alice = PrincipalContext::local_default();
+
+        // Create unsealed `policy: "all"` group for 3 multi-turn racing agent sessions
+        let grp = call_inproc(
+            &state,
+            &alice,
+            json!({"jsonrpc": "2.0", "id": 1, "method": "group.create", "params": {"policy": "all"}}),
+        )
+        .await;
+        let gid = grp["result"]["group_id"].as_str().unwrap().to_string();
+
+        // Racer A finishes Turn 1 and submits Turn 2 while Racer B & C are mid-flight
+        let _t_a1 = call_inproc(
+            &state,
+            &alice,
+            json!({"jsonrpc": "2.0", "id": 2, "method": "task.submit", "params": {"group_id": gid, "delta": "FAST_TURN_1"}}),
+        )
+        .await;
+        let _t_b1 = call_inproc(
+            &state,
+            &alice,
+            json!({"jsonrpc": "2.0", "id": 3, "method": "task.submit", "params": {"group_id": gid, "delta": "SLOW_AGENT_B"}}),
+        )
+        .await;
+        let _t_c1 = call_inproc(
+            &state,
+            &alice,
+            json!({"jsonrpc": "2.0", "id": 4, "method": "task.submit", "params": {"group_id": gid, "delta": "SLOW_AGENT_C"}}),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Group must remain open after Racer A's Turn 1 completes, accepting Turn 2
+        let t_a2 = call_inproc(
+            &state,
+            &alice,
+            json!({"jsonrpc": "2.0", "id": 5, "method": "task.submit", "params": {"group_id": gid, "delta": "FAST_TURN_2"}}),
+        )
+        .await;
+        assert!(t_a2["result"]["task_id"].as_str().is_some());
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Verifier passes for Racer A -> coordinator calls group.cancel -> cancels losing in-flight B & C
+        let cancel_res = call_inproc(
+            &state,
+            &alice,
+            json!({"jsonrpc": "2.0", "id": 6, "method": "group.cancel", "params": {"group_id": gid, "reason": "winner_verified"}}),
+        )
+        .await;
+        assert_eq!(cancel_res["result"]["state"], "cancelled");
+
+        let st = call_inproc(
+            &state,
+            &alice,
+            json!({"jsonrpc": "2.0", "id": 7, "method": "group.status", "params": {"group_id": gid}}),
+        )
+        .await;
+        assert_eq!(st["result"]["state"], "cancelled");
+        assert_eq!(st["result"]["completed"], 2);
+        assert_eq!(st["result"]["cancelled"], 2);
+
+        // Any subsequent turn from a losing agent is immediately rejected with -32014 (group_closed)
+        let late = call_inproc(
+            &state,
+            &alice,
+            json!({"jsonrpc": "2.0", "id": 8, "method": "task.submit", "params": {"group_id": gid, "delta": "LOSER_NEXT_TURN"}}),
+        )
+        .await;
+        assert_eq!(late["error"]["code"], -32014);
+
+        drop(state);
         worker.abort();
     }
 }

@@ -1306,6 +1306,47 @@ impl AscendClusterRouter {
         matches!(req.send().await, Ok(r) if r.status().is_success())
     }
 
+    /// Forward an OASP `task.reprioritize` or `group.straggler_boost` update to the
+    /// native pure-Rust Ascend engine (`POST /v1/oasp/reprioritize`).
+    pub async fn reprioritize_task(
+        &self,
+        replica_id: Option<&str>,
+        task_id: &str,
+        priority: u8,
+        class: Option<&str>,
+    ) -> bool {
+        if self.backend != AscendBackendKind::OminiXDs4fAscend {
+            return false;
+        }
+        let targets: Vec<Arc<AscendReplica>> = match replica_id.and_then(|rid| self.replica_index_by_id(rid)) {
+            Some(idx) => vec![Arc::clone(&self.replicas[idx])],
+            None => self.replicas.clone(),
+        };
+        let mut payload = json!({
+            "id": task_id,
+            "task_id": task_id,
+            "priority": priority,
+        });
+        if let Some(c) = class {
+            payload["class"] = json!(c);
+        }
+        let mut any_ok = false;
+        for replica in targets {
+            let url = format!("{}/v1/oasp/reprioritize", replica.api_root());
+            let req = self.apply_auth(
+                self.client
+                    .post(url)
+                    .header(CONTENT_TYPE, "application/json")
+                    .timeout(Duration::from_secs(3))
+                    .json(&payload),
+            );
+            if matches!(req.send().await, Ok(r) if r.status().is_success()) {
+                any_ok = true;
+            }
+        }
+        any_ok
+    }
+
     /// Prefix warmup for OASP `ctx.fork(warm="eager")`.
     /// - On `OminiX-ds4f-ascend`: calls native prefill-only `POST /v1/oasp/warm` (`max_tokens=0`,
     ///   exact `chat_template_kwargs`, optional native HBM KV pin, zero wasted decode step).
@@ -1631,7 +1672,7 @@ impl AscendClusterRouter {
         let replica = Arc::clone(&self.replicas[prepared.replica_idx]);
         let _rep_guard = ReplicaInflightGuard::acquire(&replica.in_flight);
         replica.total_requests.fetch_add(1, Ordering::Relaxed);
-        state.active_responses.fetch_add(1, Ordering::Relaxed);
+        let active_guard = ReplicaInflightGuard::acquire(&state.active_responses);
 
         let mut payload = prepared.chat_payload.clone();
         payload["stream"] = json!(false);
@@ -1649,7 +1690,7 @@ impl AscendClusterRouter {
             )
             .send()
             .await;
-        state.active_responses.fetch_sub(1, Ordering::Relaxed);
+        drop(active_guard);
 
         let resp = send_res.map_err(|e| (502, format!("Ascend vLLM request failed: {e}")))?;
         if !resp.status().is_success() {
@@ -1817,7 +1858,7 @@ impl AscendClusterRouter {
         let replica = Arc::clone(&self.replicas[prepared.replica_idx]);
         let _rep_guard = ReplicaInflightGuard::acquire(&replica.in_flight);
         replica.total_requests.fetch_add(1, Ordering::Relaxed);
-        state.active_responses.fetch_add(1, Ordering::Relaxed);
+        let active_guard = ReplicaInflightGuard::acquire(&state.active_responses);
 
         let resp_id = next_response_id();
         let use_native_oasp = self.backend == AscendBackendKind::OminiXDs4fAscend;
@@ -1838,6 +1879,10 @@ impl AscendClusterRouter {
             let url = format!("{}/v1/oasp/chat", replica.api_root());
             let mut native_payload = prepared.chat_payload.clone();
             native_payload["ctx_id"] = json!(&resp_id);
+            native_payload["task_id"] = json!(task_id);
+            if let Some(sched) = body.get("x_ominix_schedule") {
+                native_payload["x_ominix_schedule"] = sched.clone();
+            }
             native_payload["pin_on_tool_calls_ttl_ms"] = json!(60_000u64);
             if let Some(ttl) = prepared.pin_ttl_ms {
                 native_payload["pin_ttl_ms"] = json!(ttl);
@@ -1865,6 +1910,10 @@ impl AscendClusterRouter {
                     // Engine restarted or evicted context store -> transparent full-history retry!
                     let mut fallback = prepared.chat_payload.clone();
                     fallback["ctx_id"] = json!(&resp_id);
+                    fallback["task_id"] = json!(task_id);
+                    if let Some(sched) = body.get("x_ominix_schedule") {
+                        fallback["x_ominix_schedule"] = sched.clone();
+                    }
                     fallback["pin_on_tool_calls_ttl_ms"] = json!(60_000u64);
                     if let Some(ttl) = prepared.pin_ttl_ms {
                         fallback["pin_ttl_ms"] = json!(ttl);
@@ -1905,7 +1954,7 @@ impl AscendClusterRouter {
                     Some("context_length_exceeded" | "context_window_exceeded") => -32022,
                     _ => -32000,
                 };
-                state.active_responses.fetch_sub(1, Ordering::Relaxed);
+                drop(active_guard);
                 let mut ev = json!({
                     "type": "task.failed",
                     "status": status,
@@ -1924,7 +1973,7 @@ impl AscendClusterRouter {
                 return;
             }
             Err(e) => {
-                state.active_responses.fetch_sub(1, Ordering::Relaxed);
+                drop(active_guard);
                 state
                     .oasp_runtime
                     .emit_task_event(
@@ -2120,7 +2169,7 @@ impl AscendClusterRouter {
             }
         }
 
-        state.active_responses.fetch_sub(1, Ordering::Relaxed);
+        drop(active_guard);
 
         if let Some(err_msg) = stream_err {
             state
@@ -2909,5 +2958,160 @@ vllm:prefix_cache_queries_total{engine="0"} 10000.0
         let (code2, msg2) = parse_upstream_error(legacy_json);
         assert_eq!(code2.as_deref(), Some("context_length_exceeded"));
         assert!(msg2.contains("context_length_exceeded"));
+    }
+
+    #[tokio::test]
+    async fn ascend_reprioritize_and_abort_safe_active_responses_guard() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::{broadcast, mpsc};
+
+        let captured_reprio: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_chat: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let reprio_bg = Arc::clone(&captured_reprio);
+        let chat_bg = Arc::clone(&captured_chat);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let reprio_c = Arc::clone(&reprio_bg);
+                let chat_c = Arc::clone(&chat_bg);
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = sock.read(&mut tmp).await {
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdrs = String::from_utf8_lossy(&raw[..pos]);
+                                for line in hdrs.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(hend) = header_end {
+                            if raw.len() >= hend + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let hend = header_end.unwrap_or(raw.len());
+                    let head = String::from_utf8_lossy(&raw[..hend]);
+                    let first_line = head.lines().next().unwrap_or("");
+                    let body_val: Value =
+                        serde_json::from_slice(&raw[hend..]).unwrap_or(Value::Null);
+
+                    if first_line.starts_with("POST /v1/oasp/reprioritize") {
+                        reprio_c.lock().await.push(body_val);
+                        let j = r#"{"ok":true,"updated":true}"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{j}",
+                            j.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else if first_line.starts_with("POST /v1/oasp/chat") {
+                        chat_c.lock().await.push(body_val);
+                        // Stall so caller can abort mid-flight and verify zero counter leak
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                });
+            }
+        });
+
+        let cluster = Arc::new(AscendClusterRouter::for_test_with_backend(
+            vec![format!("http://{addr}")],
+            AscendBackendKind::OminiXDs4fAscend,
+            AscendTopology::Single8x910B,
+            AscendClusterMode::Perf,
+            Some("glm-5.3".to_string()),
+            None,
+        ));
+
+        // 1. Reprioritize forwards to /v1/oasp/reprioritize on native Ascend backend
+        let ok = cluster
+            .reprioritize_task(Some("ascend-0"), "tsk_straggler_1", 210, Some("interactive"))
+            .await;
+        assert!(ok);
+        let reprio = captured_reprio.lock().await;
+        assert_eq!(reprio.len(), 1);
+        assert_eq!(reprio[0]["task_id"], "tsk_straggler_1");
+        assert_eq!(reprio[0]["priority"], 210);
+        assert_eq!(reprio[0]["class"], "interactive");
+
+        // 2. Aborting run_oasp_task_streaming mid-flight cleans up BOTH in_flight and active_responses
+        let (inference_tx, _irx) = mpsc::channel(4);
+        let (training_tx, _trx) = mpsc::channel(1);
+        let (progress_tx, _) = broadcast::channel(1);
+        let (download_tx, _drx) = mpsc::channel(1);
+        let (download_progress_tx, _) = broadcast::channel(1);
+        let state = Arc::new(AppState {
+            inference_tx,
+            training_tx,
+            progress_tx,
+            cancel_flag: Default::default(),
+            download_tx,
+            download_progress_tx,
+            download_cancel_flags: Default::default(),
+            server_config: Arc::new(crate::server_config::ServerConfig::default()),
+            sglang_router: None,
+            ascend_cluster: Some(Arc::clone(&cluster)),
+            ascend_config: None,
+            ascend_tts_backend: None,
+            response_store: Arc::new(RwLock::new(crate::types::ResponseStore::default())),
+            responses_upstream: None,
+            active_responses: Arc::new(AtomicUsize::new(0)),
+            oasp_runtime: Arc::new(crate::handlers::oasp::OaspRuntime::default()),
+            cluster: None,
+        });
+
+        let c_bg = Arc::clone(&cluster);
+        let st_bg = Arc::clone(&state);
+        let h = tokio::spawn(async move {
+            c_bg.run_oasp_task_streaming(
+                &st_bg,
+                "tsk_abort_1",
+                "tenant:test".to_string(),
+                None,
+                Some("ascend-0"),
+                true,
+                json!({
+                    "model": "glm-5.3",
+                    "input": [{"role": "user", "content": "hi"}],
+                    "x_ominix_schedule": {"class": "agent", "priority": 128, "task_id": "tsk_abort_1"}
+                }),
+                Instant::now(),
+            )
+            .await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(state.active_responses.load(Ordering::Relaxed), 1);
+        assert_eq!(cluster.replicas[0].in_flight.load(Ordering::Relaxed), 1);
+
+        h.abort();
+        let _ = h.await;
+
+        assert_eq!(state.active_responses.load(Ordering::Relaxed), 0);
+        assert_eq!(cluster.replicas[0].in_flight.load(Ordering::Relaxed), 0);
+        let chats = captured_chat.lock().await;
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0]["task_id"], "tsk_abort_1");
+        assert_eq!(chats[0]["x_ominix_schedule"]["priority"], 128);
+
+        server.abort();
     }
 }
