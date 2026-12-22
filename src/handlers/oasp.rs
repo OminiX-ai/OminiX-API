@@ -3184,6 +3184,7 @@ mod tests {
             oasp_runtime: Arc::new(OaspRuntime::with_replay_capacity(replay_cap)),
             cluster: None,
             model_catalog: Arc::new(crate::backend::ModelCatalog::new()),
+            kdn_router: Arc::new(crate::backend::KdnRouter::new()),
         }
     }
 

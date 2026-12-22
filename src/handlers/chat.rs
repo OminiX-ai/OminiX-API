@@ -13,9 +13,9 @@ use super::helpers::{get_state, send_and_wait};
 /// Timeout for LLM chat completions (can be long for large responses)
 const CHAT_TIMEOUT: Duration = Duration::from_secs(300); // 5 minutes
 
-fn chat_stream(
+fn chat_stream<G: Send + 'static>(
     response: reqwest::Response,
-    lease: Option<crate::cluster::ReplicaLease>,
+    lease: Option<G>,
 ) -> impl tokio_stream::Stream<Item = std::io::Result<Bytes>> {
     let is_sse = response
         .headers()
@@ -194,9 +194,134 @@ pub async fn chat_completions(
         }
     }
 
-    // If an upstream OASP/DS4F cluster backend is configured (OMINIX_RESPONSES_UPSTREAM_URL)
-    // and no explicit SGLang route claims this model, proxy raw JSON + SSE stream losslessly
-    // so reasoning_content, tool_calls, max_tokens, and usage pass through byte-for-byte.
+    // Unified health-aware KV-directory router (merges Ascend 910B, MLX, and multi-upstream
+    // HTTP backends while excluding unhealthy/draining replicas automatically).
+    if !state.kdn_router.is_empty().await {
+        let parsed_val = serde_json::from_slice::<serde_json::Value>(&raw_bytes).ok();
+        let model_name = parsed_val
+            .as_ref()
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
+            .unwrap_or_default();
+        let claimed_by_sglang = state
+            .sglang_router
+            .as_ref()
+            .is_some_and(|r| r.routes_model(&model_name));
+        if !claimed_by_sglang && state.kdn_router.has_route_for_model(&model_name).await {
+            let prefix_key = parsed_val
+                .as_ref()
+                .and_then(crate::cluster::extract_prefix_key_from_chat);
+            let require_vision = raw_bytes.windows(9).any(|w| w == b"image_url")
+                || raw_bytes.windows(11).any(|w| w == b"input_image")
+                || raw_bytes.windows(7).any(|w| w == b"file_id");
+            let route_req = crate::backend::KdnRouteRequest {
+                model_id: model_name.clone(),
+                prefix_key,
+                preferred_replica_id: None,
+                strict_preferred: false,
+                estimated_prompt_tokens: Some(raw_bytes.len() / 4),
+                require_vision,
+            };
+            let lease = match state.kdn_router.select_and_lease(&route_req).await {
+                Ok(l) => l,
+                Err(err) => {
+                    let sc = salvo::http::StatusCode::from_u16(err.status)
+                        .unwrap_or(salvo::http::StatusCode::SERVICE_UNAVAILABLE);
+                    crate::error::render_error(res, sc, &err.message, &err.code);
+                    return Ok(());
+                }
+            };
+            let prepared_bytes =
+                match crate::handlers::files::prepare_deepseek_chat_bytes(raw_bytes).await {
+                    Ok(b) => b,
+                    Err((code, msg)) => {
+                        let sc = salvo::http::StatusCode::from_u16(code)
+                            .unwrap_or(salvo::http::StatusCode::BAD_REQUEST);
+                        crate::error::render_error(res, sc, &msg, "invalid_request_error");
+                        return Ok(());
+                    }
+                };
+            let accept_hdr = req
+                .headers()
+                .get(salvo::http::header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
+            let replica_id = lease.replica_id.clone();
+            let node_id = lease.node_id.clone();
+            match lease.backend.chat_completions(prepared_bytes, accept_hdr).await {
+                Ok(crate::backend::BackendChatResponse::Stream { response: upstream_resp }) => {
+                    let status = salvo::http::StatusCode::from_u16(upstream_resp.status().as_u16())
+                        .unwrap_or(salvo::http::StatusCode::OK);
+                    res.status_code(status);
+                    let ct_string = upstream_resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    if let Some(ref ct_str) = ct_string {
+                        if let Ok(hv) = ct_str.parse() {
+                            res.headers_mut()
+                                .insert(salvo::http::header::CONTENT_TYPE, hv);
+                        }
+                    }
+                    if let Ok(hv) = replica_id.parse() {
+                        res.headers_mut().insert("x-ominix-replica-id", hv);
+                    }
+                    if let Ok(hv) = node_id.parse() {
+                        res.headers_mut().insert("x-ominix-node-id", hv);
+                    }
+                    let is_json = ct_string
+                        .as_deref()
+                        .is_some_and(|s| s.contains("application/json"));
+                    if is_json {
+                        match upstream_resp.bytes().await {
+                            Ok(body_bytes) => {
+                                if let Ok(mut val) =
+                                    serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                                {
+                                    crate::handlers::files::enrich_deepseek_usage(&mut val);
+                                    res.render(Json(val));
+                                } else {
+                                    let _ = res.write_body(body_bytes);
+                                }
+                            }
+                            Err(err) => {
+                                crate::error::render_error(
+                                    res,
+                                    salvo::http::StatusCode::BAD_GATEWAY,
+                                    &format!("upstream response read error: {err}"),
+                                    "upstream_error",
+                                );
+                            }
+                        }
+                    } else {
+                        res.headers_mut().insert(
+                            salvo::http::header::CACHE_CONTROL,
+                            "no-cache".parse().unwrap(),
+                        );
+                        res.stream(chat_stream(upstream_resp, Some(lease)));
+                    }
+                }
+                Ok(crate::backend::BackendChatResponse::Json { status, mut body, .. }) => {
+                    let sc = salvo::http::StatusCode::from_u16(status)
+                        .unwrap_or(salvo::http::StatusCode::OK);
+                    res.status_code(sc);
+                    crate::handlers::files::enrich_deepseek_usage(&mut body);
+                    res.render(Json(body));
+                }
+                Err(err) => {
+                    if err.status == 502 {
+                        state.kdn_router.mark_unhealthy(&replica_id).await;
+                    }
+                    let status = salvo::http::StatusCode::from_u16(err.status)
+                        .unwrap_or(salvo::http::StatusCode::BAD_GATEWAY);
+                    crate::error::render_error(res, status, &err.message, &err.code);
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    // Fallback single upstream passthrough when KdnRouter is empty (`OMINIX_RESPONSES_UPSTREAM_URL`)
     if let Some(upstream) = state.responses_upstream.as_ref() {
         let model_name = serde_json::from_slice::<serde_json::Value>(&raw_bytes)
             .ok()
@@ -267,7 +392,7 @@ pub async fn chat_completions(
                             salvo::http::header::CACHE_CONTROL,
                             "no-cache".parse().unwrap(),
                         );
-                        res.stream(chat_stream(upstream_resp, None));
+                        res.stream(chat_stream::<crate::cluster::ReplicaLease>(upstream_resp, None));
                     }
                 }
                 Err((code, msg)) => {

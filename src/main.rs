@@ -243,6 +243,17 @@ async fn main() -> eyre::Result<()> {
             model_catalog.upsert(entry).await;
         }
     }
+    let sglang_arc = sglang_router.map(std::sync::Arc::new);
+    let kdn_router = backend::KdnRouter::from_env_and_backends(
+        responses_upstream.as_deref(),
+        sglang_arc.clone(),
+    );
+    if !kdn_router.is_empty().await {
+        let _kdn_bg = kdn_router.spawn_background_refresh(
+            std::sync::Arc::clone(&model_catalog),
+            std::time::Duration::from_secs(5),
+        );
+    }
 
     let state = AppState {
         inference_tx,
@@ -253,7 +264,7 @@ async fn main() -> eyre::Result<()> {
         download_progress_tx,
         download_cancel_flags,
         server_config,
-        sglang_router: sglang_router.map(std::sync::Arc::new),
+        sglang_router: sglang_arc,
         ascend_config,
         ascend_tts_backend,
         response_store: std::sync::Arc::new(tokio::sync::RwLock::new(
@@ -264,6 +275,7 @@ async fn main() -> eyre::Result<()> {
         oasp_runtime: std::sync::Arc::new(handlers::oasp::OaspRuntime::default()),
         cluster,
         model_catalog,
+        kdn_router,
     };
 
     #[cfg(unix)]

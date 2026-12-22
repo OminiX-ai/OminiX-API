@@ -261,6 +261,11 @@ pub struct ClusterModelAdvertisement {
     pub max_model_len: Option<u64>,
     pub max_output_tokens: Option<u64>,
     pub local_in_process: bool,
+    /// True if configured as VLM/OCR, marked `vision: true` in policy, or dynamically
+    /// discovered with `"vision": true` via live replica `/health` or `/v1/models`.
+    pub vision: bool,
+    /// Live parallel topology discovered via `/health` (arbitrary `DP × TP / EP / nnodes`).
+    pub topology: Option<crate::backend::ParallelTopology>,
 }
 
 // ============================================================================
@@ -302,6 +307,12 @@ struct ReplicaRecord {
     last_used_ms: Arc<AtomicU64>,
     prefix_hits: u64,
     kv_dir: Option<KvDirectorySnapshot>,
+    healthy: bool,
+    consecutive_failures: u32,
+    discovered_vision: bool,
+    discovered_max_model_len: Option<u64>,
+    discovered_max_output_tokens: Option<u64>,
+    discovered_topology: Option<crate::backend::ParallelTopology>,
 }
 
 struct NodeRuntimeState {
@@ -424,6 +435,12 @@ impl SchedulerState {
                         last_used_ms: Arc::new(AtomicU64::new(now)),
                         prefix_hits: 0,
                         kv_dir: None,
+                        healthy: true,
+                        consecutive_failures: 0,
+                        discovered_vision: model.vision || matches!(model.modality.as_str(), "vlm" | "ocr"),
+                        discovered_max_model_len: model.max_model_len,
+                        discovered_max_output_tokens: model.max_output_tokens,
+                        discovered_topology: None,
                     },
                 );
             }
@@ -712,6 +729,12 @@ impl ClusterScheduler {
                         last_used_ms: Arc::new(AtomicU64::new(now)),
                         prefix_hits: 0,
                         kv_dir: None,
+                        healthy: true,
+                        consecutive_failures: 0,
+                        discovered_vision: model.vision || matches!(model.modality.as_str(), "vlm" | "ocr"),
+                        discovered_max_model_len: model.max_model_len,
+                        discovered_max_output_tokens: model.max_output_tokens,
+                        discovered_topology: None,
                     });
                 }
             }
@@ -844,7 +867,12 @@ impl ClusterScheduler {
             .iter()
             .filter(|p| p.enabled)
             .map(|p| {
-                let ready = st.ready_replica_count(&p.model_id);
+                let ready_reps: Vec<&ReplicaRecord> = st
+                    .replicas
+                    .values()
+                    .filter(|r| r.model_id == p.model_id && r.state == ReplicaState::Ready && r.healthy)
+                    .collect();
+                let ready = ready_reps.len();
                 let loading = st.pending_loads.contains_key(&p.model_id);
                 let state = if ready > 0 || p.local_in_process {
                     "loaded"
@@ -853,6 +881,23 @@ impl ClusterScheduler {
                 } else {
                     "cold"
                 };
+                let discovered_vision = ready_reps.iter().any(|r| r.discovered_vision);
+                let vision = p.vision
+                    || matches!(p.modality.to_ascii_lowercase().as_str(), "vlm" | "ocr")
+                    || discovered_vision;
+                let discovered_mlen = ready_reps
+                    .iter()
+                    .find_map(|r| r.discovered_max_model_len);
+                let discovered_mout = ready_reps
+                    .iter()
+                    .find_map(|r| r.discovered_max_output_tokens);
+                let topology = ready_reps
+                    .iter()
+                    .find_map(|r| r.discovered_topology.clone());
+                let mut endpoints = p.endpoints_for_modality();
+                if vision && !endpoints.iter().any(|e| e == "/v1/files") {
+                    endpoints.push("/v1/files".to_string());
+                }
                 ClusterModelAdvertisement {
                     model_id: p.model_id.clone(),
                     modality: p.modality.clone(),
@@ -861,11 +906,13 @@ impl ClusterScheduler {
                     max_replicas: p.max_replicas.max(p.static_upstreams.len()),
                     pinned: p.pinned,
                     est_wired_gb: p.est_wired_gb,
-                    tp_size: p.tp_size,
-                    endpoints: p.endpoints_for_modality(),
-                    max_model_len: p.max_model_len,
-                    max_output_tokens: p.max_output_tokens,
+                    tp_size: topology.as_ref().map(|t| t.tp_size).unwrap_or(p.tp_size),
+                    endpoints,
+                    max_model_len: discovered_mlen.or(p.max_model_len),
+                    max_output_tokens: discovered_mout.or(p.max_output_tokens),
                     local_in_process: p.local_in_process,
+                    vision,
+                    topology,
                 }
             })
             .collect()
@@ -879,9 +926,33 @@ impl ClusterScheduler {
             .iter()
             .filter(|p| p.enabled)
             .map(|p| {
-                let ready = st.ready_replica_count(&p.model_id);
+                let ready_reps: Vec<&ReplicaRecord> = st
+                    .replicas
+                    .values()
+                    .filter(|r| r.model_id == p.model_id && r.state == ReplicaState::Ready && r.healthy)
+                    .collect();
                 let warming = st.pending_loads.contains_key(&p.model_id);
-                crate::backend::ModelCatalogEntry::from_cluster_policy(p, ready, warming)
+                let mut entry =
+                    crate::backend::ModelCatalogEntry::from_cluster_policy(p, ready_reps.len(), warming);
+                if ready_reps.iter().any(|r| r.discovered_vision) {
+                    entry.vision = true;
+                    if !entry.input_modalities.iter().any(|m| m == "image") {
+                        if entry.input_modalities.is_empty() {
+                            entry.input_modalities.push("text".into());
+                        }
+                        entry.input_modalities.push("image".into());
+                    }
+                }
+                if let Some(mlen) = ready_reps.iter().find_map(|r| r.discovered_max_model_len) {
+                    entry.context_window = Some(mlen);
+                }
+                if let Some(mout) = ready_reps.iter().find_map(|r| r.discovered_max_output_tokens) {
+                    entry.max_output_tokens = Some(mout);
+                }
+                if let Some(topo) = ready_reps.iter().find_map(|r| r.discovered_topology.clone()) {
+                    entry.topology = Some(topo);
+                }
+                entry
             })
             .collect()
     }
@@ -945,9 +1016,12 @@ impl ClusterScheduler {
                             "port": r.port,
                             "is_static": r.is_static,
                             "state": match r.state {
-                                ReplicaState::Ready => "ready",
+                                ReplicaState::Ready => if r.healthy { "ready" } else { "unhealthy" },
                                 ReplicaState::Evicting => "evicting",
                             },
+                            "healthy": r.healthy,
+                            "vision": r.discovered_vision,
+                            "topology": r.discovered_topology,
                             "active_slots": active,
                             "max_slots": r.max_slots,
                             "est_wired_gb": r.est_wired_gb,
@@ -1118,78 +1192,166 @@ impl ClusterScheduler {
             }
         }
 
-        // Poll ready replicas' `/v1/oasp/kv/directory` in parallel (best-effort 300ms timeout).
+        // Poll ready replicas' `/health` + `/v1/oasp/kv/directory` in parallel (best-effort short timeouts).
+        struct ReplicaProbeUpdate {
+            rid: String,
+            health_status: Option<bool>,
+            vision: bool,
+            max_model_len: Option<u64>,
+            max_output_tokens: Option<u64>,
+            topology: Option<crate::backend::ParallelTopology>,
+            kv_dir: Option<KvDirectorySnapshot>,
+        }
         let mut kv_handles = Vec::with_capacity(kv_dir_targets.len());
         for (rid, base_url, token) in kv_dir_targets {
             let client = self.upstream_client.clone();
             kv_handles.push(tokio::spawn(async move {
-                let url = format!("{}/v1/oasp/kv/directory", base_url.trim_end_matches('/'));
-                let mut req = client.get(&url).timeout(Duration::from_millis(300));
-                if let Some(tok) = token {
-                    req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+                let root = crate::backend::capabilities::normalize_api_root(&base_url);
+
+                // 1. Dynamic `/health` probe (2xx -> healthy + topology/vision; 5xx or unreachable -> unhealthy; 404 -> unknown)
+                let health_url = format!("{root}/health");
+                let mut hreq = client.get(&health_url).timeout(Duration::from_millis(400));
+                if let Some(ref tok) = token {
+                    hreq = hreq.header(AUTHORIZATION, format!("Bearer {tok}"));
                 }
-                let Ok(resp) = req.send().await else {
-                    return None;
-                };
-                if !resp.status().is_success() {
-                    return None;
-                }
-                let Ok(val) = resp.json::<Value>().await else {
-                    return None;
-                };
-                let epoch = val.get("epoch").and_then(Value::as_u64).unwrap_or(0);
-                let mut entry_scores = HashMap::new();
-                let mut ram_entries = 0usize;
-                let mut disk_entries = 0usize;
-                let mut max_tokens = 0usize;
-                if let Some(arr) = val.get("entries").and_then(Value::as_array) {
-                    for e in arr {
-                        let Some(h) = e.get("hash").and_then(Value::as_str) else {
-                            continue;
-                        };
-                        let toks = e.get("tokens").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        let tier = e.get("tier").and_then(Value::as_str).unwrap_or("l2");
-                        let tier_bonus = if tier == "l15" {
-                            ram_entries += 1;
-                            1u64
-                        } else {
-                            disk_entries += 1;
-                            0u64
-                        };
-                        max_tokens = max_tokens.max(toks);
-                        entry_scores.insert(h.to_string(), (toks as u64).saturating_mul(2) + tier_bonus);
+                let mut health_status: Option<bool> = None;
+                let mut vision = false;
+                let mut max_model_len = None;
+                let mut max_output_tokens = None;
+                let mut topology = None;
+                match hreq.send().await {
+                    Ok(resp) => {
+                        let code = resp.status().as_u16();
+                        if resp.status().is_success() {
+                            health_status = Some(true);
+                            if let Ok(val) = resp.json::<Value>().await {
+                                let st_ok = val
+                                    .get("status")
+                                    .and_then(Value::as_str)
+                                    .map(|s| !s.eq_ignore_ascii_case("unhealthy") && !s.eq_ignore_ascii_case("error"))
+                                    .unwrap_or(true);
+                                health_status = Some(st_ok);
+                                let caps = crate::backend::BackendCapabilities::from_health_json(
+                                    &val,
+                                    crate::backend::ArchKind::Mlx,
+                                );
+                                vision = caps.vision;
+                                max_model_len = caps.context_window;
+                                max_output_tokens = caps.max_output_tokens;
+                                if val.get("dp_size").is_some()
+                                    || val.get("tp_size").is_some()
+                                    || val.get("ep_size").is_some()
+                                    || val.get("topology").is_some()
+                                {
+                                    topology = Some(caps.topology);
+                                }
+                            }
+                        } else if code >= 500 {
+                            health_status = Some(false);
+                        }
+                    }
+                    Err(_) => {
+                        health_status = Some(false);
                     }
                 }
-                let count = val
-                    .get("count")
-                    .and_then(Value::as_u64)
-                    .map(|c| c as usize)
-                    .unwrap_or(entry_scores.len());
-                Some((
+
+                // 2. Live `/v1/oasp/kv/directory` probe
+                let kv_url = format!("{root}/v1/oasp/kv/directory");
+                let mut req = client.get(&kv_url).timeout(Duration::from_millis(300));
+                if let Some(ref tok) = token {
+                    req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+                }
+                let kv_dir = match req.send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        health_status = Some(true);
+                        resp.json::<Value>().await.ok().map(|val| {
+                            let epoch = val.get("epoch").and_then(Value::as_u64).unwrap_or(0);
+                            let mut entry_scores = HashMap::new();
+                            let mut ram_entries = 0usize;
+                            let mut disk_entries = 0usize;
+                            let mut max_tokens = 0usize;
+                            if let Some(arr) = val.get("entries").and_then(Value::as_array) {
+                                for e in arr {
+                                    let Some(h) = e.get("hash").and_then(Value::as_str) else {
+                                        continue;
+                                    };
+                                    let toks = e.get("tokens").and_then(Value::as_u64).unwrap_or(0) as usize;
+                                    let tier = e.get("tier").and_then(Value::as_str).unwrap_or("l2");
+                                    let tier_bonus = if tier == "l15" {
+                                        ram_entries += 1;
+                                        1u64
+                                    } else {
+                                        disk_entries += 1;
+                                        0u64
+                                    };
+                                    max_tokens = max_tokens.max(toks);
+                                    entry_scores.insert(h.to_string(), (toks as u64).saturating_mul(2) + tier_bonus);
+                                }
+                            }
+                            let count = val
+                                .get("count")
+                                .and_then(Value::as_u64)
+                                .map(|c| c as usize)
+                                .unwrap_or(entry_scores.len());
+                            KvDirectorySnapshot {
+                                epoch,
+                                count,
+                                ram_entries,
+                                disk_entries,
+                                max_tokens,
+                                entry_scores,
+                            }
+                        })
+                    }
+                    _ => None,
+                };
+
+                ReplicaProbeUpdate {
                     rid,
-                    KvDirectorySnapshot {
-                        epoch,
-                        count,
-                        ram_entries,
-                        disk_entries,
-                        max_tokens,
-                        entry_scores,
-                    },
-                ))
+                    health_status,
+                    vision,
+                    max_model_len,
+                    max_output_tokens,
+                    topology,
+                    kv_dir,
+                }
             }));
         }
-        let mut kv_updates = Vec::new();
+        let mut probe_updates = Vec::new();
         for h in kv_handles {
-            if let Ok(Some(item)) = h.await {
-                kv_updates.push(item);
+            if let Ok(item) = h.await {
+                probe_updates.push(item);
             }
         }
 
         let now = now_ms();
         let mut st = self.inner.write().await;
-        for (rid, snap) in kv_updates {
-            if let Some(rep) = st.replicas.get_mut(&rid) {
-                rep.kv_dir = Some(snap);
+        for upd in probe_updates {
+            if let Some(rep) = st.replicas.get_mut(&upd.rid) {
+                if let Some(ok) = upd.health_status {
+                    if ok {
+                        rep.healthy = true;
+                        rep.consecutive_failures = 0;
+                    } else {
+                        rep.consecutive_failures = rep.consecutive_failures.saturating_add(1);
+                        rep.healthy = false;
+                    }
+                }
+                if upd.vision {
+                    rep.discovered_vision = true;
+                }
+                if let Some(mlen) = upd.max_model_len {
+                    rep.discovered_max_model_len = Some(mlen);
+                }
+                if let Some(mout) = upd.max_output_tokens {
+                    rep.discovered_max_output_tokens = Some(mout);
+                }
+                if let Some(topo) = upd.topology {
+                    rep.discovered_topology = Some(topo);
+                }
+                if let Some(snap) = upd.kv_dir {
+                    rep.kv_dir = Some(snap);
+                }
             }
         }
         for (node_id, res) in results {
@@ -1479,7 +1641,7 @@ impl ClusterScheduler {
         let mut views: Vec<ReplicaRouteView> = st
             .replicas
             .values()
-            .filter(|r| r.model_id == canonical_model && r.state == ReplicaState::Ready)
+            .filter(|r| r.model_id == canonical_model && r.state == ReplicaState::Ready && r.healthy)
             .map(|r| {
                 let mut kv_warm_score = 0u64;
                 if let Some(ref key) = opts.prefix_key {
@@ -1776,6 +1938,12 @@ impl ClusterScheduler {
                         last_used_ms: Arc::new(AtomicU64::new(now)),
                         prefix_hits: 0,
                         kv_dir: None,
+                        healthy: true,
+                        consecutive_failures: 0,
+                        discovered_vision: policy.vision || matches!(policy.modality.as_str(), "vlm" | "ocr"),
+                        discovered_max_model_len: policy.max_model_len,
+                        discovered_max_output_tokens: policy.max_output_tokens,
+                        discovered_topology: None,
                     },
                 );
                 st.metrics.total_loads += 1;
@@ -2986,6 +3154,7 @@ mod tests {
             oasp_runtime: Arc::new(crate::handlers::oasp::OaspRuntime::default()),
             cluster: Some(sched.clone()),
             model_catalog: Arc::new(crate::backend::ModelCatalog::new()),
+            kdn_router: Arc::new(crate::backend::KdnRouter::new()),
         };
 
         let api_port = free_port();

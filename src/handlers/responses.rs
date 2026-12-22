@@ -115,6 +115,17 @@ impl ResponsesUpstream {
         &self.base_url
     }
 
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
+    pub fn configured_models(&self) -> Vec<String> {
+        self.models
+            .as_ref()
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn routes_model(&self, model: &str) -> bool {
         match &self.models {
             Some(set) => set.contains(model),
@@ -788,6 +799,116 @@ pub async fn responses_create(
                 }
             }
             return Ok(());
+        }
+    }
+
+    // Unified health-aware KV-directory router (handles multi-upstream Ascend 910B / MLX / CUDA)
+    if !state.kdn_router.is_empty().await {
+        let model = body
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let claimed_by_sglang = state
+            .sglang_router
+            .as_ref()
+            .is_some_and(|r| r.routes_model(&model));
+        if !claimed_by_sglang && state.kdn_router.has_route_for_model(&model).await {
+            if let Err((code, msg)) = crate::handlers::files::prepare_deepseek_value(&mut body).await {
+                let sc = salvo::http::StatusCode::from_u16(code)
+                    .unwrap_or(salvo::http::StatusCode::BAD_REQUEST);
+                crate::error::render_error(res, sc, &msg, "invalid_request_error");
+                return Ok(());
+            }
+            let route_req = crate::backend::KdnRouteRequest {
+                model_id: model,
+                prefix_key: crate::cluster::extract_prefix_key_from_responses(&body),
+                preferred_replica_id: None,
+                strict_preferred: false,
+                estimated_prompt_tokens: None,
+                require_vision: body.to_string().contains("input_image")
+                    || body.to_string().contains("image_url"),
+            };
+            let lease = match state.kdn_router.select_and_lease(&route_req).await {
+                Ok(l) => l,
+                Err(err) => {
+                    let sc = salvo::http::StatusCode::from_u16(err.status)
+                        .unwrap_or(salvo::http::StatusCode::SERVICE_UNAVAILABLE);
+                    crate::error::render_error(res, sc, &err.message, &err.code);
+                    return Ok(());
+                }
+            };
+            if lease.capabilities.supports_responses_api {
+                let replica_id = lease.replica_id.clone();
+                if let Ok(hv) = replica_id.parse() {
+                    res.headers_mut().insert("x-ominix-replica-id", hv);
+                }
+                if let Ok(hv) = lease.node_id.parse() {
+                    res.headers_mut().insert("x-ominix-node-id", hv);
+                }
+                let guard = InflightGuard::acquire(&state.active_responses);
+                if is_streaming {
+                    match lease.backend.responses_sse(body).await {
+                        Ok(up_resp) => {
+                            res.headers_mut().insert(
+                                salvo::http::header::CONTENT_TYPE,
+                                "text/event-stream; charset=utf-8".parse().unwrap(),
+                            );
+                            res.headers_mut().insert(
+                                salvo::http::header::CACHE_CONTROL,
+                                "no-cache".parse().unwrap(),
+                            );
+                            let mut up_stream = up_resp.bytes_stream();
+                            let stream = async_stream::stream! {
+                                let _guard = guard;
+                                let _lease = lease;
+                                while let Some(chunk) = up_stream.next().await {
+                                    match chunk {
+                                        Ok(bytes) => yield Ok::<Bytes, std::io::Error>(bytes),
+                                        Err(e) => {
+                                            yield Err(std::io::Error::other(e.to_string()));
+                                            break;
+                                        }
+                                    }
+                                }
+                            };
+                            res.stream(stream);
+                        }
+                        Err(err) => {
+                            if err.status == 502 {
+                                state.kdn_router.mark_unhealthy(&replica_id).await;
+                            }
+                            drop(guard);
+                            drop(lease);
+                            let sc = salvo::http::StatusCode::from_u16(err.status)
+                                .unwrap_or(salvo::http::StatusCode::BAD_GATEWAY);
+                            crate::error::render_error(res, sc, &err.message, &err.code);
+                        }
+                    }
+                    return Ok(());
+                } else {
+                    let result = lease.backend.responses_json(body).await;
+                    drop(guard);
+                    drop(lease);
+                    match result {
+                        Ok((status, val)) => {
+                            let sc = salvo::http::StatusCode::from_u16(status)
+                                .unwrap_or(salvo::http::StatusCode::OK);
+                            res.status_code(sc);
+                            res.render(Json(val));
+                        }
+                        Err(err) => {
+                            if err.status == 502 {
+                                state.kdn_router.mark_unhealthy(&replica_id).await;
+                            }
+                            let sc = salvo::http::StatusCode::from_u16(err.status)
+                                .unwrap_or(salvo::http::StatusCode::BAD_GATEWAY);
+                            crate::error::render_error(res, sc, &err.message, &err.code);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
         }
     }
 
@@ -1585,6 +1706,7 @@ mod tests {
             oasp_runtime: Arc::new(crate::handlers::oasp::OaspRuntime::default()),
             cluster: None,
             model_catalog: Arc::new(crate::backend::ModelCatalog::new()),
+            kdn_router: Arc::new(crate::backend::KdnRouter::new()),
         }
     }
 

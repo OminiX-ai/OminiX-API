@@ -3,6 +3,7 @@
 
 pub mod capabilities;
 pub mod catalog;
+pub mod kdn_router;
 pub mod traits;
 
 pub use capabilities::{
@@ -12,6 +13,9 @@ pub use capabilities::{
 };
 pub use catalog::{
     CoLocationBudget, ModelCatalog, ModelCatalogEntry, ModelLifecycleState,
+};
+pub use kdn_router::{
+    KdnReplicaSnapshot, KdnRouteLease, KdnRouteRequest, KdnRouter, KdnRouterMetrics,
 };
 pub use traits::{
     BackendChatResponse, BackendError, BackendHealth, BoxFuture, HttpOpenAiBackend,

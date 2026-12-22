@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc, RwLock};
 
-use crate::backend::ModelCatalog;
+use crate::backend::{KdnRouter, ModelCatalog};
 use crate::cluster::ClusterScheduler;
 use crate::download;
 use crate::engines::ascend::AscendConfig;
@@ -61,4 +61,6 @@ pub struct AppState {
     pub cluster: Option<Arc<ClusterScheduler>>,
     /// Unified v2 multi-model / multi-modal catalog (merges config, `/health`, `/v1/models`, and disk inventory).
     pub model_catalog: Arc<ModelCatalog>,
+    /// Unified v2 health-aware KV-directory router (merges Ascend, MLX, and SGLang/CUDA backends).
+    pub kdn_router: Arc<KdnRouter>,
 }
