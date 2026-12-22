@@ -8,7 +8,7 @@ pub mod image;
 pub mod models;
 pub mod oasp;
 pub mod responses;
-mod sse;
+pub(crate) mod sse;
 pub mod training;
 pub mod version;
 pub mod vlm;

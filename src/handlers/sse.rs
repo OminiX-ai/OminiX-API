@@ -9,7 +9,7 @@ use tokio_stream::{Stream, StreamExt};
 
 /// Keep line endings for the chat proxy. Borrow whole lines from the HTTP
 /// chunk and copy only a line that spans chunks.
-pub(super) fn lines(
+pub(crate) fn lines(
     mut chunks: impl Stream<Item = reqwest::Result<Bytes>> + Unpin,
 ) -> impl Stream<Item = io::Result<Bytes>> {
     async_stream::try_stream! {
@@ -33,7 +33,7 @@ pub(super) fn lines(
     }
 }
 
-pub(super) fn events(
+pub(crate) fn events(
     chunks: impl Stream<Item = reqwest::Result<Bytes>> + Unpin,
 ) -> impl Stream<Item = io::Result<Value>> {
     async_stream::try_stream! {

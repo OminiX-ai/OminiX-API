@@ -495,7 +495,19 @@ pub(crate) async fn execute_responses_local(
             RESPONSES_TIMEOUT,
         )
         .await
-        .map_err(|e| (e.code.as_u16(), format!("LLM inference failed: {}", e.name)))?
+        .map_err(|e| {
+            let detail = e.detail.unwrap_or(e.name);
+            let low = detail.to_ascii_lowercase();
+            let status = if low.contains("context_window_exceeded")
+                || low.contains("context_length_exceeded")
+                || low.contains("maximum context length")
+            {
+                400
+            } else {
+                e.code.as_u16()
+            };
+            (status, format!("LLM inference failed: {detail}"))
+        })?
     };
 
     let (output, assistant_msg, emitted_calls, status) =
