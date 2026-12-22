@@ -871,6 +871,21 @@ impl ClusterScheduler {
             .collect()
     }
 
+    /// Snapshot unified v2 [`crate::backend::ModelCatalogEntry`] records for all enabled cluster models.
+    pub async fn catalog_entries(&self) -> Vec<crate::backend::ModelCatalogEntry> {
+        let st = self.inner.read().await;
+        st.config
+            .models
+            .iter()
+            .filter(|p| p.enabled)
+            .map(|p| {
+                let ready = st.ready_replica_count(&p.model_id);
+                let warming = st.pending_loads.contains_key(&p.model_id);
+                crate::backend::ModelCatalogEntry::from_cluster_policy(p, ready, warming)
+            })
+            .collect()
+    }
+
     /// Build JSON snapshot for `GET /v1/cluster/state`.
     pub async fn cluster_state_json(&self) -> Value {
         let now = now_ms();
@@ -2783,6 +2798,10 @@ mod tests {
             local_in_process: false,
             max_model_len: Some(1_048_576),
             max_output_tokens: Some(32_768),
+            supported_arch: vec![],
+            latency_class: None,
+            kdn_profile_id: None,
+            vision: false,
         }
     }
 
@@ -2913,6 +2932,10 @@ mod tests {
                     local_in_process: false,
                     max_model_len: Some(262_144),
                     max_output_tokens: Some(131_072),
+                    supported_arch: vec![],
+                    latency_class: None,
+                    kdn_profile_id: None,
+                    vision: false,
                 },
                 qwen4,
             ],
@@ -2962,6 +2985,7 @@ mod tests {
             active_responses: Arc::new(AtomicUsize::new(0)),
             oasp_runtime: Arc::new(crate::handlers::oasp::OaspRuntime::default()),
             cluster: Some(sched.clone()),
+            model_catalog: Arc::new(crate::backend::ModelCatalog::new()),
         };
 
         let api_port = free_port();
@@ -3563,6 +3587,10 @@ mod tests {
                 local_in_process: false,
                 max_model_len: Some(1_048_576),
                 max_output_tokens: Some(131_072),
+                supported_arch: vec![],
+                latency_class: None,
+                kdn_profile_id: None,
+                vision: false,
             }],
             ..ClusterConfig::default()
         };

@@ -18,6 +18,7 @@ use eyre::Context;
 use salvo::prelude::*;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+mod backend;
 mod chip;
 mod cluster;
 mod config;
@@ -236,6 +237,13 @@ async fn main() -> eyre::Result<()> {
         None => None,
     };
 
+    let model_catalog = std::sync::Arc::new(backend::ModelCatalog::new());
+    if let Some(ref sched) = cluster {
+        for entry in sched.catalog_entries().await {
+            model_catalog.upsert(entry).await;
+        }
+    }
+
     let state = AppState {
         inference_tx,
         training_tx,
@@ -255,6 +263,7 @@ async fn main() -> eyre::Result<()> {
         active_responses: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         oasp_runtime: std::sync::Arc::new(handlers::oasp::OaspRuntime::default()),
         cluster,
+        model_catalog,
     };
 
     #[cfg(unix)]

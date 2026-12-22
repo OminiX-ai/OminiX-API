@@ -3183,6 +3183,7 @@ mod tests {
             active_responses: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             oasp_runtime: Arc::new(OaspRuntime::with_replay_capacity(replay_cap)),
             cluster: None,
+            model_catalog: Arc::new(crate::backend::ModelCatalog::new()),
         }
     }
 
@@ -3647,6 +3648,10 @@ mod tests {
                 local_in_process: false,
                 max_model_len: None,
                 max_output_tokens: None,
+                supported_arch: vec![],
+                latency_class: None,
+                kdn_profile_id: None,
+                vision: false,
             }],
             ..ClusterConfig::default()
         };

@@ -1584,6 +1584,7 @@ mod tests {
             active_responses: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             oasp_runtime: Arc::new(crate::handlers::oasp::OaspRuntime::default()),
             cluster: None,
+            model_catalog: Arc::new(crate::backend::ModelCatalog::new()),
         }
     }
 

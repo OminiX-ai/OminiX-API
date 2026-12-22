@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc, RwLock};
 
+use crate::backend::ModelCatalog;
 use crate::cluster::ClusterScheduler;
 use crate::download;
 use crate::engines::ascend::AscendConfig;
@@ -58,4 +59,6 @@ pub struct AppState {
     /// Optional ADR 0005 cluster placement & dynamic multi-model load/evict scheduler
     /// (enabled via `OMINIX_CLUSTER_CONFIG`).
     pub cluster: Option<Arc<ClusterScheduler>>,
+    /// Unified v2 multi-model / multi-modal catalog (merges config, `/health`, `/v1/models`, and disk inventory).
+    pub model_catalog: Arc<ModelCatalog>,
 }

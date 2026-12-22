@@ -29,6 +29,9 @@ qwen3-tts-core = { path = "../OminiX-MLX/qwen3-tts-core" }
 # Native Ascend TTS FFI (wire-up lives here in B2; handler integration in B3).
 qwen-tts-ascend-sys = { path = "qwen-tts-ascend-sys" }
 
+# Canonical OASP/1.0-draft wire protocol & SDK types (zero-fork parity)
+oasp-sdk = { path = "../oasp-sdk-rs" }
+
 # GGML/Ascend backend (enabled via feature flag)
 # qwen3-tts-ggml = { path = "../OminiX-MLX/qwen3-tts-ggml", optional = true }
 # llama-sys = { path = "../OminiX-MLX/llama-sys", optional = true }
