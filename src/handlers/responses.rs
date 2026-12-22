@@ -960,43 +960,30 @@ async fn forward_upstream_sse_to_ws(
     crate::handlers::files::prepare_deepseek_value(&mut body).await?;
     body["stream"] = json!(true);
     let up_resp = upstream.post_sse(&body).await?;
-    let mut stream = up_resp.bytes_stream();
-    let mut buf = String::new();
+    let events = super::sse::events(up_resp.bytes_stream());
+    tokio::pin!(events);
     let mut completed_resp: Option<Value> = None;
 
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| (502, format!("upstream SSE read error: {e}")))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim().to_string();
-            buf.drain(..=pos);
-            let Some(data) = line.strip_prefix("data: ") else {
-                continue;
-            };
-            if data == "[DONE]" {
-                continue;
-            }
-            if let Ok(mut ev) = serde_json::from_str::<Value>(data) {
-                if ev["type"].as_str() == Some("response.failed") {
-                    let msg = ev
-                        .pointer("/error/message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("upstream response failed")
-                        .to_string();
-                    return Err((502, msg));
-                }
-                if matches!(
-                    ev["type"].as_str(),
-                    Some("response.completed" | "response.incomplete")
-                ) {
-                    completed_resp = Some(ev["response"].clone());
-                }
-                if let Some(ref sid) = stream_id {
-                    ev["stream_id"] = Value::String(sid.clone());
-                }
-                let _ = out_tx.send(ev.to_string());
-            }
+    while let Some(event) = events.next().await {
+        let mut ev = event.map_err(|e| (502, format!("upstream SSE read error: {e}")))?;
+        if ev["type"].as_str() == Some("response.failed") {
+            let msg = ev
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("upstream response failed")
+                .to_string();
+            return Err((502, msg));
         }
+        if matches!(
+            ev["type"].as_str(),
+            Some("response.completed" | "response.incomplete")
+        ) {
+            completed_resp = Some(ev["response"].clone());
+        }
+        if let Some(ref sid) = stream_id {
+            ev["stream_id"] = Value::String(sid.clone());
+        }
+        let _ = out_tx.send(ev.to_string());
     }
     Ok(completed_resp)
 }

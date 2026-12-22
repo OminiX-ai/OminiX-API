@@ -13,6 +13,45 @@ use super::helpers::{get_state, send_and_wait};
 /// Timeout for LLM chat completions (can be long for large responses)
 const CHAT_TIMEOUT: Duration = Duration::from_secs(300); // 5 minutes
 
+fn chat_stream(
+    response: reqwest::Response,
+    lease: Option<crate::cluster::ReplicaLease>,
+) -> impl tokio_stream::Stream<Item = std::io::Result<Bytes>> {
+    let is_sse = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.contains("text/event-stream"));
+    async_stream::try_stream! {
+        // A cluster slot remains occupied until the stream is dropped.
+        let _lease = lease;
+        let mut chunks = response.bytes_stream();
+        if is_sse {
+            let lines = super::sse::lines(chunks);
+            tokio::pin!(lines);
+            while let Some(line) = lines.next().await {
+                yield enrich_chat_line(line?);
+            }
+        } else {
+            while let Some(chunk) = chunks.next().await {
+                yield chunk.map_err(std::io::Error::other)?;
+            }
+        }
+    }
+}
+
+fn enrich_chat_line(line: Bytes) -> Bytes {
+    let Ok(text) = std::str::from_utf8(&line) else {
+        return line;
+    };
+    let body = text.trim_end_matches(['\r', '\n']);
+    let Some(mut enriched) = super::files::enrich_deepseek_sse_line(body) else {
+        return line;
+    };
+    enriched.push_str(&text[body.len()..]);
+    Bytes::from(enriched)
+}
+
 /// POST /v1/chat/completions - OpenAI-compatible chat completions
 #[handler]
 pub async fn chat_completions(
@@ -142,52 +181,7 @@ pub async fn chat_completions(
                             salvo::http::header::CACHE_CONTROL,
                             "no-cache".parse().unwrap(),
                         );
-                        let mut byte_stream = upstream_resp.bytes_stream();
-                        let body_stream = async_stream::stream! {
-                            // Hold lease for the entire stream lifetime so active_slots stays accurate.
-                            let _lease = lease;
-                            let mut pending = String::new();
-                            while let Some(item) = byte_stream.next().await {
-                                match item {
-                                    Ok(chunk) => {
-                                        let text = String::from_utf8_lossy(&chunk);
-                                        if pending.is_empty() && !text.contains("\"prompt_tokens\"") {
-                                            yield Ok::<Bytes, std::io::Error>(chunk);
-                                            continue;
-                                        }
-                                        pending.push_str(&text);
-                                        let mut out = String::new();
-                                        while let Some(nl) = pending.find('\n') {
-                                            let line = pending[..nl].trim_end_matches('\r');
-                                            if let Some(rewritten) = crate::handlers::files::enrich_deepseek_sse_line(line) {
-                                                out.push_str(&rewritten);
-                                                out.push('\n');
-                                            } else {
-                                                out.push_str(&pending[..=nl]);
-                                            }
-                                            pending.drain(..=nl);
-                                        }
-                                        if !out.is_empty() {
-                                            yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
-                                        }
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!("cluster upstream chat stream error: {err}");
-                                        yield Err(std::io::Error::other(err.to_string()));
-                                        break;
-                                    }
-                                }
-                            }
-                            if !pending.is_empty() {
-                                let line = pending.trim_end_matches('\r');
-                                if let Some(rewritten) = crate::handlers::files::enrich_deepseek_sse_line(line) {
-                                    yield Ok::<Bytes, std::io::Error>(Bytes::from(rewritten));
-                                } else {
-                                    yield Ok::<Bytes, std::io::Error>(Bytes::from(pending));
-                                }
-                            }
-                        };
-                        res.stream(body_stream);
+                        res.stream(chat_stream(upstream_resp, Some(lease)));
                     }
                 }
                 Err((code, msg)) => {
@@ -246,9 +240,6 @@ pub async fn chat_completions(
                                 .insert(salvo::http::header::CONTENT_TYPE, hv);
                         }
                     }
-                    let is_sse = ct_string
-                        .as_deref()
-                        .is_some_and(|s| s.contains("text/event-stream"));
                     let is_json = ct_string
                         .as_deref()
                         .is_some_and(|s| s.contains("application/json"));
@@ -271,74 +262,12 @@ pub async fn chat_completions(
                                 );
                             }
                         }
-                    } else if is_sse {
-                        res.headers_mut().insert(
-                            salvo::http::header::CACHE_CONTROL,
-                            "no-cache".parse().unwrap(),
-                        );
-                        let mut byte_stream = upstream_resp.bytes_stream();
-                        let body_stream = async_stream::stream! {
-                            let mut pending = String::new();
-                            while let Some(item) = byte_stream.next().await {
-                                match item {
-                                    Ok(chunk) => {
-                                        let text = String::from_utf8_lossy(&chunk);
-                                        if pending.is_empty() && !text.contains("\"prompt_tokens\"") {
-                                            yield Ok::<Bytes, std::io::Error>(chunk);
-                                            continue;
-                                        }
-                                        pending.push_str(&text);
-                                        let mut out = String::new();
-                                        while let Some(nl) = pending.find('\n') {
-                                            let line = pending[..nl].trim_end_matches('\r');
-                                            if let Some(rewritten) = crate::handlers::files::enrich_deepseek_sse_line(line) {
-                                                out.push_str(&rewritten);
-                                                out.push('\n');
-                                            } else {
-                                                out.push_str(&pending[..=nl]);
-                                            }
-                                            pending.drain(..=nl);
-                                        }
-                                        if !out.is_empty() {
-                                            yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
-                                        }
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!("upstream chat stream error: {err}");
-                                        yield Err(std::io::Error::other(err.to_string()));
-                                        break;
-                                    }
-                                }
-                            }
-                            if !pending.is_empty() {
-                                let line = pending.trim_end_matches('\r');
-                                if let Some(rewritten) = crate::handlers::files::enrich_deepseek_sse_line(line) {
-                                    yield Ok::<Bytes, std::io::Error>(Bytes::from(rewritten));
-                                } else {
-                                    yield Ok::<Bytes, std::io::Error>(Bytes::from(pending));
-                                }
-                            }
-                        };
-                        res.stream(body_stream);
                     } else {
                         res.headers_mut().insert(
                             salvo::http::header::CACHE_CONTROL,
                             "no-cache".parse().unwrap(),
                         );
-                        let mut byte_stream = upstream_resp.bytes_stream();
-                        let body_stream = async_stream::stream! {
-                            while let Some(item) = byte_stream.next().await {
-                                match item {
-                                    Ok(chunk) => yield Ok::<Bytes, std::io::Error>(chunk),
-                                    Err(err) => {
-                                        tracing::warn!("upstream chat stream error: {err}");
-                                        yield Err(std::io::Error::other(err.to_string()));
-                                        break;
-                                    }
-                                }
-                            }
-                        };
-                        res.stream(body_stream);
+                        res.stream(chat_stream(upstream_resp, None));
                     }
                 }
                 Err((code, msg)) => {
@@ -580,4 +509,27 @@ pub async fn chat_completions_ascend(
 
     res.render(Json(response));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn usage_enrichment_preserves_chinese_text_and_line_endings() {
+        let data = "data: {\"delta\":\"现金流\",\"usage\":{\"prompt_tokens\":12}}\r\n\r\ndata: [DONE]\n\n";
+        let bytes = data.as_bytes().chunks(1).map(|s| Ok(Bytes::copy_from_slice(s)));
+        let lines = super::super::sse::lines(tokio_stream::iter(bytes));
+        tokio::pin!(lines);
+        let mut output = Vec::new();
+        while let Some(line) = lines.next().await {
+            output.extend_from_slice(&enrich_chat_line(line.unwrap()));
+        }
+        let output = std::str::from_utf8(&output).unwrap();
+        let json = output.strip_prefix("data: ").unwrap()
+            .strip_suffix("\r\n\r\ndata: [DONE]\n\n").unwrap();
+        let event: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(event["delta"], "现金流");
+        assert_eq!(event["usage"]["prompt_cache_miss_tokens"], 12);
+    }
 }

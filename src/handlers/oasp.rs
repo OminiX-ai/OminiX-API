@@ -2366,14 +2366,14 @@ async fn run_upstream_oasp_task(
         }
     };
 
-    let mut stream = up_resp.bytes_stream();
-    let mut buf = String::new();
+    let events = super::sse::events(up_resp.bytes_stream());
+    tokio::pin!(events);
     let mut first_token_ms: Option<u64> = None;
     let mut outcome = "failed";
 
-    while let Some(chunk) = stream.next().await {
-        let bytes = match chunk {
-            Ok(b) => b,
+    while let Some(event) = events.next().await {
+        let ev = match event {
+            Ok(value) => value,
             Err(e) => {
                 state
                     .oasp_runtime
@@ -2385,200 +2385,186 @@ async fn run_upstream_oasp_task(
                 break;
             }
         };
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(pos) = buf.find('\n') {
-            let line = buf[..pos].trim().to_string();
-            buf.drain(..=pos);
-            let Some(data) = line.strip_prefix("data: ") else {
-                continue;
-            };
-            if data == "[DONE]" {
-                continue;
+        match ev["type"].as_str().unwrap_or("") {
+            "oasp.prefill" => {
+                state
+                    .oasp_runtime
+                    .emit_task_event(
+                        task_id,
+                        json!({
+                            "type": "task.prefilling",
+                            "tokens_done": ev["tokens_done"],
+                            "tokens_total": ev["tokens_total"],
+                        }),
+                    )
+                    .await;
             }
-            let Ok(ev) = serde_json::from_str::<Value>(data) else {
-                continue;
-            };
-            match ev["type"].as_str().unwrap_or("") {
-                "oasp.prefill" => {
-                    state
-                        .oasp_runtime
-                        .emit_task_event(
-                            task_id,
-                            json!({
-                                "type": "task.prefilling",
-                                "tokens_done": ev["tokens_done"],
-                                "tokens_total": ev["tokens_total"],
-                            }),
-                        )
-                        .await;
+            "oasp.preempted" => {
+                state
+                    .oasp_runtime
+                    .emit_task_event(
+                        task_id,
+                        json!({
+                            "type": "task.preempted",
+                            "preemption_mode": "pause_in_slot",
+                            "tokens_checkpointed": ev["tokens_done"],
+                            "tokens_total": ev["tokens_total"],
+                        }),
+                    )
+                    .await;
+            }
+            "response.output_text.delta" => {
+                if first_token_ms.is_none() {
+                    first_token_ms = Some(t_submit.elapsed().as_millis() as u64);
                 }
-                "oasp.preempted" => {
-                    state
-                        .oasp_runtime
-                        .emit_task_event(
-                            task_id,
-                            json!({
-                                "type": "task.preempted",
-                                "preemption_mode": "pause_in_slot",
-                                "tokens_checkpointed": ev["tokens_done"],
-                                "tokens_total": ev["tokens_total"],
-                            }),
-                        )
-                        .await;
+                state
+                    .oasp_runtime
+                    .emit_task_event(
+                        task_id,
+                        json!({"type": "task.delta", "kind": "text", "delta": ev["delta"]}),
+                    )
+                    .await;
+            }
+            "response.reasoning_text.delta" => {
+                if first_token_ms.is_none() {
+                    first_token_ms = Some(t_submit.elapsed().as_millis() as u64);
                 }
-                "response.output_text.delta" => {
-                    if first_token_ms.is_none() {
-                        first_token_ms = Some(t_submit.elapsed().as_millis() as u64);
-                    }
-                    state
-                        .oasp_runtime
-                        .emit_task_event(
-                            task_id,
-                            json!({"type": "task.delta", "kind": "text", "delta": ev["delta"]}),
-                        )
-                        .await;
-                }
-                "response.reasoning_text.delta" => {
-                    if first_token_ms.is_none() {
-                        first_token_ms = Some(t_submit.elapsed().as_millis() as u64);
-                    }
-                    state
-                        .oasp_runtime
-                        .emit_task_event(
-                            task_id,
-                            json!({"type": "task.delta", "kind": "reasoning", "delta": ev["delta"]}),
-                        )
-                        .await;
-                }
-                "response.output_item.added" => {
-                    state
-                        .oasp_runtime
-                        .emit_task_event(
-                            task_id,
-                            json!({"type": "task.delta", "kind": "tool_call_start", "item": ev["item"]}),
-                        )
-                        .await;
-                }
-                "response.function_call_arguments.delta" => {
-                    state
-                        .oasp_runtime
-                        .emit_task_event(
-                            task_id,
-                            json!({
-                                "type": "task.delta",
-                                "kind": "tool_call_args",
-                                "item_id": ev["item_id"],
-                                "delta": ev["delta"],
-                            }),
-                        )
-                        .await;
-                }
-                "response.completed" | "response.incomplete" => {
-                    let resp_obj = &ev["response"];
-                    let output_ctx_id = if cache_write && ev["type"] == "response.completed" {
-                        let cid = next_id("ctx");
-                        let anchor_id = resp_obj.get("id").and_then(Value::as_str).map(str::to_string);
-                        let tok_cnt = resp_obj
-                            .pointer("/usage/total_tokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        let tier = resp_obj
-                            .pointer("/usage/kv_tier")
-                            .and_then(Value::as_str)
-                            .unwrap_or("l1")
-                            .to_string();
-                        let mut contexts = state.oasp_runtime.contexts.write().await;
-                        if let Some(ref pid) = parent_ctx_id {
-                            if let Some(p) = contexts.get_mut(pid) {
-                                p.children.push(cid.clone());
-                            }
-                        }
-                        contexts.insert(
-                            cid.clone(),
-                            ContextRecord {
-                                ctx_id: cid.clone(),
-                                parent_ctx_id: parent_ctx_id.clone(),
-                                owner_principal: owner_principal.clone(),
-                                shared_with: HashSet::new(),
-                                anchor_id,
-                                model: model.clone(),
-                                token_count: tok_cnt,
-                                tier,
-                                replica_id: replica_id.clone(),
-                                pinned_until_ms: None,
-                                created_at_ms: now_ms(),
-                                children: Vec::new(),
-                            },
-                        );
-                        Some(cid)
-                    } else {
-                        None
-                    };
-                    let total_ms = t_submit.elapsed().as_millis() as u64;
-                    let out_toks = resp_obj
-                        .pointer("/usage/output_tokens")
+                state
+                    .oasp_runtime
+                    .emit_task_event(
+                        task_id,
+                        json!({"type": "task.delta", "kind": "reasoning", "delta": ev["delta"]}),
+                    )
+                    .await;
+            }
+            "response.output_item.added" => {
+                state
+                    .oasp_runtime
+                    .emit_task_event(
+                        task_id,
+                        json!({"type": "task.delta", "kind": "tool_call_start", "item": ev["item"]}),
+                    )
+                    .await;
+            }
+            "response.function_call_arguments.delta" => {
+                state
+                    .oasp_runtime
+                    .emit_task_event(
+                        task_id,
+                        json!({
+                            "type": "task.delta",
+                            "kind": "tool_call_args",
+                            "item_id": ev["item_id"],
+                            "delta": ev["delta"],
+                        }),
+                    )
+                    .await;
+            }
+            "response.completed" | "response.incomplete" => {
+                let resp_obj = &ev["response"];
+                let output_ctx_id = if cache_write && ev["type"] == "response.completed" {
+                    let cid = next_id("ctx");
+                    let anchor_id = resp_obj.get("id").and_then(Value::as_str).map(str::to_string);
+                    let tok_cnt = resp_obj
+                        .pointer("/usage/total_tokens")
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    let ttft_ms = first_token_ms.unwrap_or(total_ms);
-                    let decode_ms = total_ms.saturating_sub(ttft_ms);
-                    let tok_per_s = if decode_ms > 0 && out_toks > 0 {
-                        ((out_toks as f64) / (decode_ms as f64 / 1000.0) * 10.0).round() / 10.0
-                    } else {
-                        0.0
-                    };
+                    let tier = resp_obj
+                        .pointer("/usage/kv_tier")
+                        .and_then(Value::as_str)
+                        .unwrap_or("l1")
+                        .to_string();
+                    let mut contexts = state.oasp_runtime.contexts.write().await;
+                    if let Some(ref pid) = parent_ctx_id {
+                        if let Some(p) = contexts.get_mut(pid) {
+                            p.children.push(cid.clone());
+                        }
+                    }
+                    contexts.insert(
+                        cid.clone(),
+                        ContextRecord {
+                            ctx_id: cid.clone(),
+                            parent_ctx_id: parent_ctx_id.clone(),
+                            owner_principal: owner_principal.clone(),
+                            shared_with: HashSet::new(),
+                            anchor_id,
+                            model: model.clone(),
+                            token_count: tok_cnt,
+                            tier,
+                            replica_id: replica_id.clone(),
+                            pinned_until_ms: None,
+                            created_at_ms: now_ms(),
+                            children: Vec::new(),
+                        },
+                    );
+                    Some(cid)
+                } else {
+                    None
+                };
+                let total_ms = t_submit.elapsed().as_millis() as u64;
+                let out_toks = resp_obj
+                    .pointer("/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let ttft_ms = first_token_ms.unwrap_or(total_ms);
+                let decode_ms = total_ms.saturating_sub(ttft_ms);
+                let tok_per_s = if decode_ms > 0 && out_toks > 0 {
+                    ((out_toks as f64) / (decode_ms as f64 / 1000.0) * 10.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                state
+                    .oasp_runtime
+                    .emit_task_event(
+                        task_id,
+                        json!({
+                            "type": "task.completed",
+                            "status": resp_obj["status"],
+                            "output_ctx_id": output_ctx_id,
+                            "output": resp_obj["output"],
+                            "usage": resp_obj["usage"],
+                            "timing": {
+                                "ttft_ms": ttft_ms,
+                                "total_ms": total_ms,
+                                "decode_ms": decode_ms,
+                                "tok_per_s": tok_per_s,
+                            }
+                        }),
+                    )
+                    .await;
+                outcome = "completed";
+            }
+            "response.cancelled" => {
+                state
+                    .oasp_runtime
+                    .emit_task_event(task_id, json!({"type": "task.cancelled", "reason": "engine_cancelled"}))
+                    .await;
+                outcome = "cancelled";
+            }
+            "response.failed" => {
+                let code = ev.pointer("/error/code").and_then(Value::as_str).unwrap_or("");
+                let msg = ev
+                    .pointer("/error/message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("upstream failed");
+                if code == "deadline_unachievable" || msg == "deadline_unachievable" {
                     state
                         .oasp_runtime
                         .emit_task_event(
                             task_id,
-                            json!({
-                                "type": "task.completed",
-                                "status": resp_obj["status"],
-                                "output_ctx_id": output_ctx_id,
-                                "output": resp_obj["output"],
-                                "usage": resp_obj["usage"],
-                                "timing": {
-                                    "ttft_ms": ttft_ms,
-                                    "total_ms": total_ms,
-                                    "decode_ms": decode_ms,
-                                    "tok_per_s": tok_per_s,
-                                }
-                            }),
+                            json!({"type": "task.deadline_missed", "code": -32020, "message": msg}),
                         )
                         .await;
-                    outcome = "completed";
-                }
-                "response.cancelled" => {
+                    outcome = "deadline_missed";
+                } else {
                     state
                         .oasp_runtime
-                        .emit_task_event(task_id, json!({"type": "task.cancelled", "reason": "engine_cancelled"}))
+                        .emit_task_event(task_id, json!({"type": "task.failed", "message": msg}))
                         .await;
-                    outcome = "cancelled";
+                    outcome = "failed";
                 }
-                "response.failed" => {
-                    let code = ev.pointer("/error/code").and_then(Value::as_str).unwrap_or("");
-                    let msg = ev
-                        .pointer("/error/message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("upstream failed");
-                    if code == "deadline_unachievable" || msg == "deadline_unachievable" {
-                        state
-                            .oasp_runtime
-                            .emit_task_event(
-                                task_id,
-                                json!({"type": "task.deadline_missed", "code": -32020, "message": msg}),
-                            )
-                            .await;
-                        outcome = "deadline_missed";
-                    } else {
-                        state
-                            .oasp_runtime
-                            .emit_task_event(task_id, json!({"type": "task.failed", "message": msg}))
-                            .await;
-                        outcome = "failed";
-                    }
-                }
-                _ => {}
             }
+            _ => {}
         }
     }
 
