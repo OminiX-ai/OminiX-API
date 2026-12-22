@@ -1719,6 +1719,7 @@ mod tests {
             cluster: None,
             model_catalog: Arc::new(crate::backend::ModelCatalog::new()),
             kdn_router: Arc::new(crate::backend::KdnRouter::new()),
+            topology_registry: Arc::new(crate::cluster::ClusterTopologyRegistry::default()),
         }
     }
 

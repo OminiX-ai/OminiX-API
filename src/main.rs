@@ -220,6 +220,7 @@ async fn main() -> eyre::Result<()> {
         );
     }
 
+    let topology_registry = std::sync::Arc::new(cluster::ClusterTopologyRegistry::default());
     let cluster = match cluster::ClusterConfig::from_env()? {
         Some(cfg) => {
             tracing::info!(
@@ -230,12 +231,36 @@ async fn main() -> eyre::Result<()> {
                 hard_wired_gb = cfg.hard_wired_gb,
                 "Configured ADR 0005 cluster scheduler (OMINIX_CLUSTER_CONFIG)"
             );
+            topology_registry.seed_from_cluster_config(&cfg).await;
             let sched = cluster::ClusterScheduler::new(cfg);
             let _bg = sched.spawn_background_loops();
             Some(sched)
         }
         None => None,
     };
+
+    // Background stale-node heartbeat sweeper for dynamically joined nodes.
+    {
+        let reg_sweep = std::sync::Arc::clone(&topology_registry);
+        let sched_sweep = cluster.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let offline = reg_sweep.sweep_stale_nodes(now).await;
+                if let Some(ref sc) = sched_sweep {
+                    for nid in offline {
+                        sc.set_node_schedulable(&nid, false).await;
+                    }
+                }
+            }
+        });
+    }
 
     let model_catalog = std::sync::Arc::new(backend::ModelCatalog::new());
     if let Some(ref sched) = cluster {
@@ -276,6 +301,7 @@ async fn main() -> eyre::Result<()> {
         cluster,
         model_catalog,
         kdn_router,
+        topology_registry,
     };
 
     #[cfg(unix)]

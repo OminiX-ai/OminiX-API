@@ -96,6 +96,130 @@ pub struct WorkerInfo {
     pub base_url: String,
 }
 
+/// Hardware fingerprint discovered automatically by `ominix-node` (PRD §1.6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HardwareFingerprint {
+    /// Accelerator architecture: `"mlx" | "ascend" | "cuda" | "cpu"`
+    pub arch: String,
+    /// Chip / accelerator SKU (e.g. `"Apple M3 Ultra"`, `"Ascend 910B1"`, `"NVIDIA H100"`).
+    pub chip: String,
+    /// Number of accelerator devices on this node (e.g. `1` unified GPU, `8` 910B NPUs).
+    pub device_count: usize,
+    pub total_mem_gb: f64,
+    #[serde(default)]
+    pub hbm_per_device_gb: f64,
+    #[serde(default)]
+    pub nvme_free_gb: f64,
+    /// Optional high-speed fabric identifier (e.g. RoCE domain) enabling multi-node Pod auto-assembly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roce_fabric_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_bandwidth_gbps: Option<f64>,
+    #[serde(default)]
+    pub supported_engines: Vec<String>,
+}
+
+impl Default for HardwareFingerprint {
+    fn default() -> Self {
+        Self {
+            arch: if cfg!(target_os = "macos") {
+                "mlx".to_string()
+            } else {
+                "cpu".to_string()
+            },
+            chip: "unknown".to_string(),
+            device_count: 1,
+            total_mem_gb: 256.0,
+            hbm_per_device_gb: 0.0,
+            nvme_free_gb: 0.0,
+            roce_fabric_id: None,
+            link_bandwidth_gbps: None,
+            supported_engines: Vec::new(),
+        }
+    }
+}
+
+/// On-disk cached model metadata scanned automatically by `ominix-node` (PRD §1.2 & §1.6).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskModelRecord {
+    pub model_id: String,
+    pub path: String,
+    pub size_bytes: u64,
+    /// `"safetensors" | "gguf" | "mlx" | "unknown"`
+    pub format: String,
+    /// Derived strictly from `<model_dir>/config.json` — never hardcoded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub has_vision: bool,
+}
+
+/// Payload for `POST /v1/cluster/nodes/join` (dynamic node registration & re-join).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeJoinPayload {
+    pub node_id: String,
+    pub agent_url: String,
+    #[serde(default)]
+    pub worker_host: Option<String>,
+    #[serde(default)]
+    pub token: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub dedicated_elastic: bool,
+    #[serde(default)]
+    pub preference_penalty_gb: f64,
+    #[serde(default = "default_port_start")]
+    pub port_range_start: u16,
+    #[serde(default = "default_port_end")]
+    pub port_range_end: u16,
+    #[serde(default)]
+    pub soft_wired_gb: Option<f64>,
+    #[serde(default)]
+    pub hard_wired_gb: Option<f64>,
+    #[serde(default)]
+    pub hardware: HardwareFingerprint,
+    #[serde(default)]
+    pub memory: MemoryTelemetry,
+    #[serde(default)]
+    pub disk_models: Vec<DiskModelRecord>,
+    #[serde(default)]
+    pub workers: Vec<WorkerInfo>,
+}
+
+fn default_port_start() -> u16 {
+    8014
+}
+
+fn default_port_end() -> u16 {
+    8080
+}
+
+/// Payload for `POST /v1/cluster/nodes/{node_id}/heartbeat`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeHeartbeatPayload {
+    #[serde(default)]
+    pub ts_ms: u64,
+    pub memory: MemoryTelemetry,
+    #[serde(default)]
+    pub gpu_util_pct: f32,
+    #[serde(default)]
+    pub workers: Vec<WorkerInfo>,
+    #[serde(default)]
+    pub disk_models: Option<Vec<DiskModelRecord>>,
+    #[serde(default)]
+    pub hardware: Option<HardwareFingerprint>,
+}
+
+/// Payload for `POST /v1/cluster/nodes/{node_id}/leave`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NodeLeavePayload {
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub force: bool,
+}
+
 /// Telemetry snapshot returned by `GET /node/status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStatus {
@@ -108,6 +232,10 @@ pub struct NodeStatus {
     pub gpu_util_pct: f32,
     pub memory: MemoryTelemetry,
     pub workers: Vec<WorkerInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hardware: Option<HardwareFingerprint>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disk_models: Vec<DiskModelRecord>,
 }
 
 /// Request payload for `POST /node/workers/start`.
@@ -300,6 +428,212 @@ pub fn sample_host_memory(total_mem_gb_override: Option<f64>) -> MemoryTelemetry
     }
 }
 
+/// Probe local hardware fingerprint (Apple Silicon / Ascend 910B / CUDA / CPU)
+/// with optional operator overrides (`OMINIX_NODE_ARCH`, `OMINIX_NODE_CHIP`,
+/// `OMINIX_NODE_DEVICES`, `OMINIX_ROCE_FABRIC_ID`, `OMINIX_NODE_ENGINES`).
+pub fn detect_hardware_fingerprint(total_mem_gb: f64) -> HardwareFingerprint {
+    let arch = std::env::var("OMINIX_NODE_ARCH")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "mlx".to_string()
+            } else if std::path::Path::new("/usr/local/Ascend").exists() {
+                "ascend".to_string()
+            } else if std::path::Path::new("/dev/nvidia0").exists() {
+                "cuda".to_string()
+            } else {
+                "cpu".to_string()
+            }
+        });
+
+    let chip = std::env::var("OMINIX_NODE_CHIP")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                std::process::Command::new("/usr/sbin/sysctl")
+                    .args(["-n", "machdep.cpu.brand_string"])
+                    .output()
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| String::from_utf8(o.stdout).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "Apple Silicon".to_string())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                match arch.as_str() {
+                    "ascend" => "Ascend 910B".to_string(),
+                    "cuda" => "NVIDIA GPU".to_string(),
+                    _ => "x86_64/arm64 CPU".to_string(),
+                }
+            }
+        });
+
+    let device_count = std::env::var("OMINIX_NODE_DEVICES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1);
+
+    let hbm_per_device_gb = std::env::var("OMINIX_NODE_HBM_PER_DEVICE_GB")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|&g| g > 0.0)
+        .unwrap_or(if arch == "mlx" { total_mem_gb } else { 64.0 });
+
+    let roce_fabric_id = std::env::var("OMINIX_ROCE_FABRIC_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let link_bandwidth_gbps = std::env::var("OMINIX_LINK_BANDWIDTH_GBPS")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|&g| g > 0.0);
+
+    let supported_engines = std::env::var("OMINIX_NODE_ENGINES")
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| match arch.as_str() {
+            "mlx" => vec![
+                "dsv41-mlx".into(),
+                "qwen4-mlx".into(),
+                "ominix-h3-mlx".into(),
+                "qwen3-asr".into(),
+                "qwen3-tts".into(),
+            ],
+            "ascend" => vec!["dsv41-ascend-serve".into(), "mistral5-ascend".into()],
+            "cuda" => vec!["ominix-cuda".into(), "sglang-worker-v0".into()],
+            _ => vec!["cpu".into()],
+        });
+
+    HardwareFingerprint {
+        arch,
+        chip,
+        device_count,
+        total_mem_gb,
+        hbm_per_device_gb,
+        nvme_free_gb: 0.0,
+        roce_fabric_id,
+        link_bandwidth_gbps,
+        supported_engines,
+    }
+}
+
+fn parse_context_len_from_config_json(cfg: &serde_json::Value) -> Option<u64> {
+    for c in [cfg, &cfg["text_config"], &cfg["llm_config"], &cfg["language_config"]] {
+        for key in ["max_position_embeddings", "max_seq_len", "n_positions"] {
+            if let Some(n) = c.get(key).and_then(|v| v.as_u64()).filter(|&n| n > 0) {
+                return Some(n);
+            }
+        }
+        if let Some(rs) = c.get("rope_scaling") {
+            let orig = rs.get("original_max_position_embeddings").and_then(|v| v.as_f64());
+            let factor = rs.get("factor").and_then(|v| v.as_f64());
+            if let (Some(o), Some(f)) = (orig, factor) {
+                let scaled = (o * f).round();
+                if scaled > 0.0 && scaled.is_finite() {
+                    return Some(scaled as u64);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Scan local model directories for cached weights (`safetensors` / `gguf` / `config.json`),
+/// dynamically reading `context_window` and `has_vision` from `config.json` (never hardcoded).
+pub fn scan_local_disk_models(dirs: &[std::path::PathBuf]) -> Vec<DiskModelRecord> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for root in dirs {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') || !seen.insert(name.to_string()) {
+                continue;
+            }
+            let cfg_path = path.join("config.json");
+            let mut has_safetensors = false;
+            let mut has_gguf = false;
+            let mut total_bytes = 0u64;
+            if let Ok(files) = std::fs::read_dir(&path) {
+                for f in files.flatten() {
+                    let fp = f.path();
+                    if let Ok(meta) = f.metadata() {
+                        if meta.is_file() {
+                            total_bytes = total_bytes.saturating_add(meta.len());
+                        }
+                    }
+                    if let Some(ext) = fp.extension().and_then(|e| e.to_str()) {
+                        match ext {
+                            "safetensors" => has_safetensors = true,
+                            "gguf" => has_gguf = true,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if !cfg_path.is_file() && !has_safetensors && !has_gguf {
+                continue;
+            }
+            let (context_window, has_vision) = if cfg_path.is_file() {
+                std::fs::read_to_string(&cfg_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+                    .map(|v| {
+                        let ctx = parse_context_len_from_config_json(&v);
+                        let vis = v.get("vision_config").is_some()
+                            || v.get("visual").is_some()
+                            || v.get("vision_tower").is_some()
+                            || v.get("mm_projector_type").is_some();
+                        (ctx, vis)
+                    })
+                    .unwrap_or((None, false))
+            } else {
+                (None, false)
+            };
+            let format = if has_safetensors {
+                "safetensors"
+            } else if has_gguf {
+                "gguf"
+            } else {
+                "mlx"
+            };
+            out.push(DiskModelRecord {
+                model_id: name.to_string(),
+                path: path.to_string_lossy().to_string(),
+                size_bytes: total_bytes,
+                format: format.to_string(),
+                context_window,
+                has_vision,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.model_id.cmp(&b.model_id));
+    out
+}
+
 /// Measure a single child process's resident memory in GiB via `ps -o rss= -p <pid>`.
 fn sample_process_rss_gb(pid: u32) -> Option<f64> {
     #[cfg(unix)]
@@ -475,8 +809,34 @@ impl NodeAgentRuntime {
             active_gb: mem.active_gb,
             free_reclaimable_gb: mem.free_reclaimable_gb,
             gpu_util_pct: 0.0,
+            hardware: Some(detect_hardware_fingerprint(mem.total_gb)),
+            disk_models: configured_model_dirs_from_env()
+                .map(|dirs| scan_local_disk_models(&dirs))
+                .unwrap_or_default(),
             memory: mem,
             workers,
+        }
+    }
+
+    /// Build a dynamic `NodeJoinPayload` for registering with `OminiX-API` control plane.
+    pub async fn build_join_payload(&self, listen_port: u16, roles: Vec<String>) -> NodeJoinPayload {
+        let st = self.status().await;
+        NodeJoinPayload {
+            node_id: self.config.node_id.clone(),
+            agent_url: format!("http://{}:{listen_port}", self.config.advertise_host),
+            worker_host: Some(self.config.advertise_host.clone()),
+            token: self.config.token.clone(),
+            roles,
+            dedicated_elastic: false,
+            preference_penalty_gb: 0.0,
+            port_range_start: self.config.port_range_start,
+            port_range_end: self.config.port_range_end,
+            soft_wired_gb: None,
+            hard_wired_gb: Some(self.config.hard_wired_gb),
+            hardware: st.hardware.unwrap_or_else(|| detect_hardware_fingerprint(st.total_mem_gb)),
+            memory: st.memory,
+            disk_models: st.disk_models,
+            workers: st.workers,
         }
     }
 
@@ -1008,6 +1368,180 @@ impl NodeAgentClient {
             .await
             .map_err(|e| (502, format!("invalid StopWorkerResponse from {url}: {e}")))
     }
+}
+
+fn configured_model_dirs_from_env() -> Option<Vec<std::path::PathBuf>> {
+    let raw = std::env::var("OMINIX_NODE_MODEL_DIRS").ok()?;
+    let dirs: Vec<std::path::PathBuf> = raw
+        .split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .collect();
+    if dirs.is_empty() {
+        None
+    } else {
+        Some(dirs)
+    }
+}
+
+/// Client used by `ominix-node` to register (`join`), push `heartbeat`, and gracefully `leave`
+/// the `OminiX-API` control plane over LAN / Tailscale / FRP.
+#[derive(Clone)]
+pub struct ControlPlaneClient {
+    client: reqwest::Client,
+}
+
+impl Default for ControlPlaneClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ControlPlaneClient {
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(10))
+            .no_proxy()
+            .build()
+            .expect("control plane client");
+        Self { client }
+    }
+
+    pub async fn join(
+        &self,
+        control_plane_url: &str,
+        token: Option<&str>,
+        payload: &NodeJoinPayload,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!("{}/v1/cluster/nodes/join", control_plane_url.trim_end_matches('/'));
+        let mut req = self
+            .client
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .json(payload);
+        if let Some(tok) = token {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("POST {url} failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("POST {url} returned HTTP {}", resp.status().as_u16()));
+        }
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| format!("invalid join JSON response: {e}"))
+    }
+
+    pub async fn heartbeat(
+        &self,
+        control_plane_url: &str,
+        token: Option<&str>,
+        node_id: &str,
+        payload: &NodeHeartbeatPayload,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!(
+            "{}/v1/cluster/nodes/{node_id}/heartbeat",
+            control_plane_url.trim_end_matches('/')
+        );
+        let mut req = self
+            .client
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .json(payload);
+        if let Some(tok) = token {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("POST {url} failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("POST {url} returned HTTP {}", resp.status().as_u16()));
+        }
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| format!("invalid heartbeat JSON response: {e}"))
+    }
+
+    pub async fn leave(
+        &self,
+        control_plane_url: &str,
+        token: Option<&str>,
+        node_id: &str,
+        payload: &NodeLeavePayload,
+    ) -> Result<serde_json::Value, String> {
+        let url = format!(
+            "{}/v1/cluster/nodes/{node_id}/leave",
+            control_plane_url.trim_end_matches('/')
+        );
+        let mut req = self
+            .client
+            .post(&url)
+            .header(CONTENT_TYPE, "application/json")
+            .json(payload);
+        if let Some(tok) = token {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("POST {url} failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("POST {url} returned HTTP {}", resp.status().as_u16()));
+        }
+        resp.json::<serde_json::Value>()
+            .await
+            .map_err(|e| format!("invalid leave JSON response: {e}"))
+    }
+}
+
+const UDP_DISCOVER_MAGIC: &[u8] = b"OMINIX_DISCOVER_V2";
+
+/// Spawn a lightweight LAN UDP discovery responder on the control plane (`bind_addr`, e.g. `0.0.0.0:18099`).
+/// Any `ominix-node` sending `OMINIX_DISCOVER_V2` receives `{"control_plane_url": advertise_url}`.
+pub async fn spawn_control_plane_udp_beacon(
+    bind_addr: &str,
+    advertise_url: String,
+) -> std::io::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
+    let sock = tokio::net::UdpSocket::bind(bind_addr).await?;
+    let local_addr = sock.local_addr()?;
+    let reply = json!({"protocol": "ominix-discovery/v2", "control_plane_url": advertise_url})
+        .to_string()
+        .into_bytes();
+    let handle = tokio::spawn(async move {
+        let mut buf = [0u8; 256];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+            if n >= UDP_DISCOVER_MAGIC.len() && &buf[..UDP_DISCOVER_MAGIC.len()] == UDP_DISCOVER_MAGIC
+            {
+                let _ = sock.send_to(&reply, peer).await;
+            }
+        }
+    });
+    Ok((local_addr, handle))
+}
+
+/// Probe a LAN UDP target address (e.g. `255.255.255.255:18099` or `127.0.0.1:<port>`) to
+/// auto-discover the `OminiX-API` control plane URL without static configuration.
+pub async fn discover_control_plane_udp(
+    target_addr: &str,
+    timeout: Duration,
+) -> Option<String> {
+    let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
+    let _ = sock.set_broadcast(true);
+    sock.send_to(UDP_DISCOVER_MAGIC, target_addr).await.ok()?;
+    let mut buf = [0u8; 1024];
+    let (n, _) = tokio::time::timeout(timeout, sock.recv_from(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    let val: serde_json::Value = serde_json::from_slice(&buf[..n]).ok()?;
+    val.get("control_plane_url")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
 }
 
 #[cfg(test)]

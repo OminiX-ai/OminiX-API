@@ -320,6 +320,12 @@ struct NodeRuntimeState {
     last_status: Option<NodeStatus>,
     last_heartbeat_ms: u64,
     reachable: bool,
+    /// False when a node is cordoned, draining, or marked offline by dynamic lifecycle ops.
+    schedulable: bool,
+    /// Accelerator architecture reported by node hardware fingerprint (`mlx | ascend | cuda | cpu`).
+    arch: String,
+    /// Model IDs verified on this node's local NVMe/disk (placement locality preference).
+    disk_models: HashSet<String>,
     /// Optimistically reserved wired GiB while a worker spawn is in flight on this node.
     reserved_wired_gb: f64,
 }
@@ -402,6 +408,9 @@ impl SchedulerState {
                     last_status: None,
                     last_heartbeat_ms: 0,
                     reachable: true,
+                    schedulable: true,
+                    arch: "mlx".to_string(),
+                    disk_models: HashSet::new(),
                     reserved_wired_gb: 0.0,
                 },
             );
@@ -659,6 +668,9 @@ impl ClusterScheduler {
                             last_status: None,
                             last_heartbeat_ms: 0,
                             reachable: false,
+                            schedulable: true,
+                            arch: "mlx".to_string(),
+                            disk_models: HashSet::new(),
                             reserved_wired_gb: 0.0,
                         },
                     );
@@ -779,6 +791,340 @@ impl ClusterScheduler {
             "disabled_models": disabled_models,
             "evicted_replicas": evicted,
             "started_replicas": started,
+        }))
+    }
+
+    /// Register or update a dynamically joined node so it immediately participates in
+    /// elastic on-demand placement without restarting `ominix-api` (PRD §1.6).
+    pub async fn upsert_dynamic_node(
+        &self,
+        config: NodeConfig,
+        status: Option<NodeStatus>,
+        arch: String,
+        disk_models: Vec<String>,
+    ) {
+        let now = now_ms();
+        let disk_set: HashSet<String> = disk_models.into_iter().collect();
+        let mut st = self.inner.write().await;
+        if let Some(existing) = st.nodes.get_mut(&config.node_id) {
+            existing.config = config;
+            if status.is_some() {
+                existing.last_status = status;
+            }
+            existing.last_heartbeat_ms = now;
+            existing.reachable = true;
+            existing.schedulable = true;
+            existing.arch = arch;
+            if !disk_set.is_empty() {
+                existing.disk_models = disk_set;
+            }
+        } else {
+            st.nodes.insert(
+                config.node_id.clone(),
+                NodeRuntimeState {
+                    config,
+                    last_status: status,
+                    last_heartbeat_ms: now,
+                    reachable: true,
+                    schedulable: true,
+                    arch,
+                    disk_models: disk_set,
+                    reserved_wired_gb: 0.0,
+                },
+            );
+        }
+    }
+
+    /// Update a dynamically joined node's live telemetry from a pushed heartbeat.
+    pub async fn record_node_heartbeat_status(&self, node_id: &str, status: NodeStatus) {
+        let now = now_ms();
+        let mut st = self.inner.write().await;
+        if let Some(node) = st.nodes.get_mut(node_id) {
+            if let Some(ref hw) = status.hardware {
+                node.arch = hw.arch.clone();
+            }
+            if !status.disk_models.is_empty() {
+                node.disk_models = status
+                    .disk_models
+                    .iter()
+                    .map(|d| d.model_id.clone())
+                    .collect();
+            }
+            node.last_status = Some(status);
+            node.last_heartbeat_ms = now;
+            node.reachable = true;
+        }
+    }
+
+    /// Mark a node cordoned/unschedulable or schedulable again.
+    pub async fn set_node_schedulable(&self, node_id: &str, schedulable: bool) -> bool {
+        let mut st = self.inner.write().await;
+        if let Some(n) = st.nodes.get_mut(node_id) {
+            n.schedulable = schedulable;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Gracefully drain all idle dynamic workers on `node_id` (and mark node unschedulable).
+    /// Returns `(evicted_replica_ids, remaining_active_slots)`.
+    pub async fn drain_node_workers(&self, node_id: &str, force: bool) -> (Vec<String>, usize) {
+        let (victims, remaining_active) = {
+            let mut st = self.inner.write().await;
+            if let Some(n) = st.nodes.get_mut(node_id) {
+                n.schedulable = false;
+            }
+            let mut active_sum = 0usize;
+            let mut victim_rids = Vec::new();
+            for r in st.replicas.values() {
+                if r.node_id != node_id {
+                    continue;
+                }
+                let active = r.active_slots.load(Ordering::Acquire);
+                active_sum += active;
+                if !r.is_static && r.state == ReplicaState::Ready && (force || active == 0) {
+                    victim_rids.push(r.replica_id.clone());
+                }
+            }
+            let mut specs = Vec::new();
+            for rid in victim_rids {
+                if let Some(rep) = st.replicas.get_mut(&rid) {
+                    let worker_id = rep.worker_id.clone();
+                    let port = rep.port;
+                    let est_wired_gb = rep.est_wired_gb;
+                    let model_id = rep.model_id.clone();
+                    rep.state = ReplicaState::Evicting;
+                    if let Some(node) = st.nodes.get(node_id) {
+                        specs.push(VictimSpec {
+                            replica_id: rid,
+                            model_id,
+                            node_id: node_id.to_string(),
+                            agent_url: node.config.agent_url.clone(),
+                            token: node.config.token.clone(),
+                            worker_id,
+                            port,
+                            est_wired_gb,
+                        });
+                    }
+                }
+            }
+            (specs, active_sum)
+        };
+        let mut evicted = Vec::new();
+        for v in &victims {
+            if self.stop_victim_worker(v).await.is_ok() {
+                evicted.push(v.replica_id.clone());
+            }
+        }
+        (evicted, remaining_active)
+    }
+
+    /// Remove a node cleanly after drain/leave.
+    pub async fn remove_dynamic_node(&self, node_id: &str, force: bool) -> Vec<String> {
+        let (evicted, _) = self.drain_node_workers(node_id, force).await;
+        let mut st = self.inner.write().await;
+        st.nodes.remove(node_id);
+        st.replicas.retain(|_, r| r.node_id != node_id);
+        evicted
+    }
+
+    /// Single-Flight explicit on-demand model loader (`POST /v1/models/load`, `/v1/ops/models/load`).
+    /// Concurrent callers for the same cold model share ONE single-flight worker boot (zero thundering herd).
+    pub async fn load_model_single_flight(
+        self: &Arc<Self>,
+        requested_model: &str,
+        preferred_node: Option<&str>,
+    ) -> Result<Value, ClusterError> {
+        let canonical = self
+            .resolve_model_id(requested_model)
+            .await
+            .ok_or_else(|| ClusterError::UnknownModel(requested_model.to_string()))?;
+
+        // Fast path: already loaded (unless a specific preferred_node doesn't host it yet and capacity allows).
+        {
+            let st = self.inner.read().await;
+            let ready: Vec<String> = st
+                .replicas
+                .values()
+                .filter(|r| r.model_id == canonical && r.state == ReplicaState::Ready && r.healthy)
+                .map(|r| r.replica_id.clone())
+                .collect();
+            let already_on_preferred = preferred_node.is_none_or(|pn| {
+                st.replicas
+                    .values()
+                    .any(|r| r.model_id == canonical && r.node_id == pn && r.state == ReplicaState::Ready)
+            });
+            if !ready.is_empty() && already_on_preferred {
+                return Ok(json!({
+                    "ok": true,
+                    "model_id": canonical,
+                    "state": "ready",
+                    "coalesced": false,
+                    "replicas": ready,
+                }));
+            }
+        }
+
+        // Coalesce concurrent cold-load requests via single-flight `pending_loads` watch channel.
+        let (mut rx, load_timeout, coalesced) = {
+            let mut st = self.inner.write().await;
+            let cap = st.config.pending_queue_capacity;
+            let timeout = Duration::from_secs(st.config.load_wait_timeout_secs.max(5));
+
+            if let Some(pending) = st.pending_loads.get_mut(&canonical) {
+                if pending.waiters >= cap {
+                    return Err(ClusterError::AdmissionQueueFull {
+                        model_id: canonical,
+                        capacity: cap,
+                    });
+                }
+                pending.waiters += 1;
+                (pending.rx.clone(), timeout, true)
+            } else {
+                let (tx, rx) = watch::channel(LoadOutcome::Pending);
+                st.pending_loads.insert(
+                    canonical.clone(),
+                    PendingModelLoad {
+                        rx: rx.clone(),
+                        waiters: 1,
+                        target_node: preferred_node.map(str::to_string),
+                    },
+                );
+                let sched = Arc::clone(self);
+                let mid = canonical.clone();
+                let pref = preferred_node.map(str::to_string);
+                tokio::spawn(async move {
+                    let outcome = match sched
+                        .boot_replica_for_model_on_node(&mid, 220, false, pref.as_deref())
+                        .await
+                    {
+                        Ok(_) => LoadOutcome::Ready,
+                        Err(err) => LoadOutcome::Failed(err),
+                    };
+                    let _ = tx.send(outcome);
+                    sched.inner.write().await.pending_loads.remove(&mid);
+                });
+                (rx, timeout, false)
+            }
+        };
+
+        let wait_res = tokio::time::timeout(load_timeout, async {
+            loop {
+                let current = rx.borrow().clone();
+                match current {
+                    LoadOutcome::Pending => {
+                        if rx.changed().await.is_err() {
+                            break LoadOutcome::Failed(ClusterError::NodeUnavailable(
+                                canonical.clone(),
+                            ));
+                        }
+                    }
+                    done => break done,
+                }
+            }
+        })
+        .await;
+
+        {
+            let mut st = self.inner.write().await;
+            if let Some(pending) = st.pending_loads.get_mut(&canonical) {
+                pending.waiters = pending.waiters.saturating_sub(1);
+            }
+        }
+
+        match wait_res {
+            Err(_) => Err(ClusterError::LoadTimeout {
+                model_id: canonical,
+                timeout_secs: load_timeout.as_secs(),
+            }),
+            Ok(LoadOutcome::Ready) => {
+                let reps: Vec<String> = self
+                    .ready_replicas_for_model(&canonical)
+                    .await
+                    .into_iter()
+                    .map(|(rid, _)| rid)
+                    .collect();
+                Ok(json!({
+                    "ok": true,
+                    "model_id": canonical,
+                    "state": "ready",
+                    "coalesced": coalesced,
+                    "replicas": reps,
+                }))
+            }
+            Ok(LoadOutcome::Failed(err)) => Err(err),
+            Ok(LoadOutcome::Pending) => Err(ClusterError::NodeUnavailable(canonical)),
+        }
+    }
+
+    /// Graceful on-demand model unloader (`POST /v1/models/unload`, `/v1/ops/models/unload`).
+    pub async fn unload_model_on_demand(
+        &self,
+        requested_model: &str,
+        node_id: Option<&str>,
+        force: bool,
+    ) -> Result<Value, (u16, String)> {
+        let canonical = self
+            .resolve_model_id(requested_model)
+            .await
+            .ok_or_else(|| (404, format!("unknown cluster model '{requested_model}'")))?;
+
+        let (victims, skipped_active) = {
+            let mut st = self.inner.write().await;
+            let mut specs = Vec::new();
+            let mut active_blocked = 0usize;
+            let rids: Vec<String> = st
+                .replicas
+                .values()
+                .filter(|r| {
+                    r.model_id == canonical
+                        && !r.is_static
+                        && r.state == ReplicaState::Ready
+                        && node_id.is_none_or(|nid| r.node_id == nid)
+                })
+                .map(|r| r.replica_id.clone())
+                .collect();
+            for rid in rids {
+                if let Some(rep) = st.replicas.get_mut(&rid) {
+                    let active = rep.active_slots.load(Ordering::Acquire);
+                    if active > 0 && !force {
+                        active_blocked += 1;
+                        continue;
+                    }
+                    let nid = rep.node_id.clone();
+                    let worker_id = rep.worker_id.clone();
+                    let port = rep.port;
+                    let est_wired_gb = rep.est_wired_gb;
+                    rep.state = ReplicaState::Evicting;
+                    if let Some(node) = st.nodes.get(&nid) {
+                        specs.push(VictimSpec {
+                            replica_id: rid,
+                            model_id: canonical.clone(),
+                            node_id: nid,
+                            agent_url: node.config.agent_url.clone(),
+                            token: node.config.token.clone(),
+                            worker_id,
+                            port,
+                            est_wired_gb,
+                        });
+                    }
+                }
+            }
+            (specs, active_blocked)
+        };
+
+        let mut unloaded = Vec::new();
+        for v in &victims {
+            if self.stop_victim_worker(v).await.is_ok() {
+                unloaded.push(v.replica_id.clone());
+            }
+        }
+        Ok(json!({
+            "ok": true,
+            "model_id": canonical,
+            "unloaded_replicas": unloaded,
+            "skipped_active_replicas": skipped_active,
         }))
     }
 
@@ -1838,6 +2184,17 @@ impl ClusterScheduler {
         request_priority: u8,
         is_scale_out: bool,
     ) -> Result<String, ClusterError> {
+        self.boot_replica_for_model_on_node(model_id, request_priority, is_scale_out, None)
+            .await
+    }
+
+    async fn boot_replica_for_model_on_node(
+        &self,
+        model_id: &str,
+        request_priority: u8,
+        is_scale_out: bool,
+        preferred_node_override: Option<&str>,
+    ) -> Result<String, ClusterError> {
         // Ensure we have at least one telemetry sample from nodes before placing.
         let needs_poll = {
             let st = self.inner.read().await;
@@ -1847,7 +2204,9 @@ impl ClusterScheduler {
             self.refresh_node_telemetry().await;
         }
 
-        let (policy, plan) = self.plan_placement(model_id, request_priority).await?;
+        let (policy, plan) = self
+            .plan_placement_with_hint(model_id, request_priority, preferred_node_override)
+            .await?;
 
         // Update pending_loads target_node for observability.
         {
@@ -1993,10 +2352,11 @@ impl ClusterScheduler {
     /// Select the best node for `model_id` respecting 185 GiB soft / 200 GiB hard guardrails.
     /// Spreads across nodes without evicting first; if no node fits directly, computes the
     /// lowest-impact eviction plan strictly honoring ADR 0005 Decision 5.
-    async fn plan_placement(
+    async fn plan_placement_with_hint(
         &self,
         model_id: &str,
         request_priority: u8,
+        preferred_node_override: Option<&str>,
     ) -> Result<(ModelPolicy, PlacementPlan), ClusterError> {
         let now = now_ms();
         let mut st = self.inner.write().await;
@@ -2012,7 +2372,15 @@ impl ClusterScheduler {
             let mut ids: Vec<String> = st
                 .nodes
                 .values()
-                .filter(|n| n.reachable)
+                .filter(|n| {
+                    n.reachable
+                        && n.schedulable
+                        && (policy.supported_arch.is_empty()
+                            || policy
+                                .supported_arch
+                                .iter()
+                                .any(|a| a.eq_ignore_ascii_case(&n.arch)))
+                })
                 .map(|n| n.config.node_id.clone())
                 .collect();
             ids.sort();
@@ -2023,15 +2391,21 @@ impl ClusterScheduler {
         }
 
         let preferred_bonus = |node_id: &str| -> f64 {
-            policy
+            let override_bonus = if preferred_node_override == Some(node_id) {
+                1_000.0
+            } else {
+                0.0
+            };
+            let policy_bonus = policy
                 .preferred_nodes
                 .iter()
                 .position(|p| p == node_id)
                 .map(|idx| ((policy.preferred_nodes.len() - idx) as f64) * 5.0)
-                .unwrap_or(0.0)
+                .unwrap_or(0.0);
+            override_bonus + policy_bonus
         };
 
-        // Pass 1: Direct placement without eviction (spreads models across all 4 Macs first!).
+        // Pass 1: Direct placement without eviction (spreads models + favors local disk weights).
         let mut best_direct: Option<(f64, String)> = None;
         let mut max_headroom_seen = f64::NEG_INFINITY;
 
@@ -2055,7 +2429,13 @@ impl ClusterScheduler {
                     .filter(|r| r.node_id == *nid && !r.is_static)
                     .count();
                 let spread_bonus = if already_hosts { 0.0 } else { 500.0 };
+                let disk_locality_bonus = if n.disk_models.contains(&policy.model_id) {
+                    200.0
+                } else {
+                    0.0
+                };
                 let score = spread_bonus
+                    + disk_locality_bonus
                     + preferred_bonus(nid)
                     + (soft - eff_wired - policy.est_wired_gb)
                     - (sidecar_count as f64 * 10.0)
@@ -3155,6 +3535,7 @@ mod tests {
             cluster: Some(sched.clone()),
             model_catalog: Arc::new(crate::backend::ModelCatalog::new()),
             kdn_router: Arc::new(crate::backend::KdnRouter::new()),
+            topology_registry: Arc::new(crate::cluster::ClusterTopologyRegistry::default()),
         };
 
         let api_port = free_port();

@@ -31,6 +31,8 @@ pub async fn load_model(
         model: String,
         #[serde(default = "default_model_type")]
         model_type: String,
+        #[serde(default)]
+        node_id: Option<String>,
     }
 
     fn default_model_type() -> String {
@@ -85,6 +87,26 @@ pub async fn load_model(
             "model_route_conflict",
         );
         return Ok(());
+    }
+
+    // Single-Flight on-demand cluster model loading when claimed by ClusterScheduler.
+    if let Some(cluster) = state.cluster.as_ref() {
+        if cluster.routes_model(&request.model).await {
+            match cluster
+                .load_model_single_flight(&request.model, request.node_id.as_deref())
+                .await
+            {
+                Ok(report) => {
+                    res.render(Json(report));
+                }
+                Err(err) => {
+                    let sc = salvo::http::StatusCode::from_u16(err.http_status())
+                        .unwrap_or(salvo::http::StatusCode::SERVICE_UNAVAILABLE);
+                    render_error(res, sc, &err.to_string(), err.error_code());
+                }
+            }
+            return Ok(());
+        }
     }
 
     let inference_request = match model_type {
@@ -233,13 +255,38 @@ pub async fn unload_model(
 
     #[derive(serde::Deserialize)]
     struct UnloadModelRequest {
+        #[serde(default)]
         model_type: String,
+        #[serde(default, alias = "model_id")]
+        model: Option<String>,
+        #[serde(default)]
+        node_id: Option<String>,
+        #[serde(default)]
+        force: bool,
     }
 
     let request: UnloadModelRequest = req.parse_json().await.map_err(|e| {
         tracing::error!("Failed to parse request: {}", e);
         StatusError::bad_request()
     })?;
+
+    // Cluster-managed model unload when `model` / `model_id` matches a cluster policy.
+    if let (Some(cluster), Some(ref model_id)) = (state.cluster.as_ref(), &request.model) {
+        if cluster.routes_model(model_id).await {
+            match cluster
+                .unload_model_on_demand(model_id, request.node_id.as_deref(), request.force)
+                .await
+            {
+                Ok(report) => res.render(Json(report)),
+                Err((code, msg)) => {
+                    let sc = salvo::http::StatusCode::from_u16(code)
+                        .unwrap_or(salvo::http::StatusCode::BAD_REQUEST);
+                    render_error(res, sc, &msg, "cluster_unload_error");
+                }
+            }
+            return Ok(());
+        }
+    }
 
     tracing::info!("Unloading model type: {}", request.model_type);
 

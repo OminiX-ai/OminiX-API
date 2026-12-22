@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod chat;
+pub mod cluster_nodes;
 pub mod download;
 pub mod files;
 pub mod health;

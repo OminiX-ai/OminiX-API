@@ -178,12 +178,25 @@ pub fn build_router(state: AppState) -> Router {
                 .push(Router::with_path("oasp/ws").get(handlers::oasp::oasp_ws))
                 .push(Router::with_path("oasp/state").get(handlers::health::oasp_state))
                 .push(Router::with_path("ominix/ws").get(handlers::responses::ominix_inference_ws))
-                // ADR 0005 Cluster Control Plane
+                // ADR 0005 + v2 Dynamic Cluster Control Plane
                 .push(
                     Router::with_path("cluster")
                         .push(Router::with_path("state").get(handlers::health::cluster_state))
                         .push(Router::with_path("rebalance").post(handlers::health::cluster_rebalance))
-                        .push(Router::with_path("reload").post(handlers::health::cluster_reload)),
+                        .push(Router::with_path("reload").post(handlers::health::cluster_reload))
+                        .push(Router::with_path("topology").get(handlers::cluster_nodes::get_topology))
+                        .push(
+                            Router::with_path("nodes")
+                                .push(Router::new().get(handlers::cluster_nodes::list_nodes))
+                                .push(Router::with_path("join").post(handlers::cluster_nodes::join_node))
+                                .push(
+                                    Router::with_path("{id}")
+                                        .push(Router::with_path("heartbeat").post(handlers::cluster_nodes::node_heartbeat))
+                                        .push(Router::with_path("cordon").post(handlers::cluster_nodes::cordon_node))
+                                        .push(Router::with_path("drain").post(handlers::cluster_nodes::drain_node))
+                                        .push(Router::with_path("leave").post(handlers::cluster_nodes::leave_node)),
+                                ),
+                        ),
                 )
                 // .push(Router::with_path("chat/completions/ascend").post(handlers::chat::chat_completions_ascend))
                 // Audio — model-specific endpoints (preferred)

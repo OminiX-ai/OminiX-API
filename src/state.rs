@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc, RwLock};
 
 use crate::backend::{KdnRouter, ModelCatalog};
-use crate::cluster::ClusterScheduler;
+use crate::cluster::{ClusterScheduler, ClusterTopologyRegistry};
 use crate::download;
 use crate::engines::ascend::AscendConfig;
 use crate::engines::sglang::SglangRouter;
@@ -63,4 +63,6 @@ pub struct AppState {
     pub model_catalog: Arc<ModelCatalog>,
     /// Unified v2 health-aware KV-directory router (merges Ascend, MLX, and SGLang/CUDA backends).
     pub kdn_router: Arc<KdnRouter>,
+    /// Dynamic global node & topology registry (Discovery, Join, Heartbeat, Cordon, Drain, Leave).
+    pub topology_registry: Arc<ClusterTopologyRegistry>,
 }
