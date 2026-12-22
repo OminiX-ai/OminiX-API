@@ -12,6 +12,7 @@ use crate::engines::tts_trait::TextToSpeech;
 use crate::handlers::oasp::OaspRuntime;
 use crate::handlers::responses::ResponsesUpstream;
 use crate::inference::InferenceRequest;
+use crate::ops::OpsEngine;
 use crate::server_config::ServerConfig;
 use crate::training;
 use crate::types::{DownloadProgressEvent, ResponseStore, TrainingProgressEvent};
@@ -65,4 +66,6 @@ pub struct AppState {
     pub kdn_router: Arc<KdnRouter>,
     /// Dynamic global node & topology registry (Discovery, Join, Heartbeat, Cordon, Drain, Leave).
     pub topology_registry: Arc<ClusterTopologyRegistry>,
+    /// Versioned v2 Ops Control Plane engine (telemetry, incidents, approvals, audit, `octos` OpsLoop).
+    pub ops: Arc<OpsEngine>,
 }

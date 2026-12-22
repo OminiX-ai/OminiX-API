@@ -3536,6 +3536,7 @@ mod tests {
             model_catalog: Arc::new(crate::backend::ModelCatalog::new()),
             kdn_router: Arc::new(crate::backend::KdnRouter::new()),
             topology_registry: Arc::new(crate::cluster::ClusterTopologyRegistry::default()),
+            ops: Arc::new(crate::ops::OpsEngine::default()),
         };
 
         let api_port = free_port();

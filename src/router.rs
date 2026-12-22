@@ -86,6 +86,7 @@ pub fn build_router(state: AppState) -> Router {
         .push(Router::with_path("health").get(handlers::health::health))
         .push(Router::with_path("readyz").get(handlers::health::readiness))
         .push(Router::with_path("version").get(handlers::version::get_version))
+        .push(Router::with_path("metrics").get(handlers::ops::prometheus_metrics))
         // Root-level DeepSeek API routes (official base_url = https://api.deepseek.com without /v1)
         .push(
             Router::new()
@@ -196,6 +197,55 @@ pub fn build_router(state: AppState) -> Router {
                                         .push(Router::with_path("drain").post(handlers::cluster_nodes::drain_node))
                                         .push(Router::with_path("leave").post(handlers::cluster_nodes::leave_node)),
                                 ),
+                        ),
+                )
+                // OminiX-API v2 Versioned Ops Control Plane & AIOps APIs (for separate Dashboard repo)
+                .push(
+                    Router::with_path("ops")
+                        .push(Router::with_path("version").get(handlers::ops::ops_version))
+                        .push(
+                            Router::with_path("topology")
+                                .push(Router::new().get(handlers::ops::ops_topology))
+                                .push(Router::with_path("stream").get(handlers::ops::ops_topology_stream)),
+                        )
+                        .push(
+                            Router::with_path("telemetry")
+                                .push(Router::new().get(handlers::ops::ops_telemetry))
+                                .push(Router::with_path("stream").get(handlers::ops::ops_telemetry_stream)),
+                        )
+                        .push(
+                            Router::with_path("models")
+                                .push(Router::new().get(handlers::ops::ops_models))
+                                .push(Router::with_path("load").post(handlers::ops::ops_model_load))
+                                .push(Router::with_path("unload").post(handlers::ops::ops_model_unload)),
+                        )
+                        .push(
+                            Router::with_path("incidents")
+                                .push(Router::new().get(handlers::ops::ops_list_incidents))
+                                .push(
+                                    Router::with_path("{id}/resolve")
+                                        .post(handlers::ops::ops_resolve_incident),
+                                ),
+                        )
+                        .push(
+                            Router::with_path("approvals")
+                                .push(Router::new().get(handlers::ops::ops_list_approvals))
+                                .push(
+                                    Router::with_path("{id}")
+                                        .push(Router::with_path("approve").post(handlers::ops::ops_approve))
+                                        .push(Router::with_path("reject").post(handlers::ops::ops_reject)),
+                                ),
+                        )
+                        .push(Router::with_path("audit").get(handlers::ops::ops_audit))
+                        .push(
+                            Router::with_path("tools")
+                                .push(Router::new().get(handlers::ops::ops_tools_list))
+                                .push(Router::with_path("execute").post(handlers::ops::ops_tools_execute)),
+                        )
+                        .push(
+                            Router::with_path("agent")
+                                .push(Router::with_path("diagnose").post(handlers::ops::ops_agent_diagnose))
+                                .push(Router::with_path("chat").post(handlers::ops::ops_agent_chat)),
                         ),
                 )
                 // .push(Router::with_path("chat/completions/ascend").post(handlers::chat::chat_completions_ascend))

@@ -489,6 +489,7 @@ mod tests {
             model_catalog: Arc::new(crate::backend::ModelCatalog::new()),
             kdn_router: Arc::new(crate::backend::KdnRouter::new()),
             topology_registry: Arc::new(ClusterTopologyRegistry::default()),
+            ops: Arc::new(crate::ops::OpsEngine::default()),
         };
 
         let api_port = std::net::TcpListener::bind("127.0.0.1:0")

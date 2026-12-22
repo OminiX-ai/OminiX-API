@@ -8,6 +8,7 @@ pub mod helpers;
 pub mod image;
 pub mod models;
 pub mod oasp;
+pub mod ops;
 pub mod responses;
 pub(crate) mod sse;
 pub mod training;

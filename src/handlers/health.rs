@@ -909,6 +909,7 @@ mod tests {
             model_catalog: catalog,
             kdn_router: kdn,
             topology_registry: Arc::new(crate::cluster::ClusterTopologyRegistry::default()),
+            ops: Arc::new(crate::ops::OpsEngine::default()),
         };
 
         let api_port = std::net::TcpListener::bind("127.0.0.1:0")

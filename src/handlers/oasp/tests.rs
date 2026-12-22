@@ -46,6 +46,7 @@ fn test_state(inference_tx: mpsc::Sender<InferenceRequest>, replay_cap: usize) -
         model_catalog: Arc::new(crate::backend::ModelCatalog::new()),
         kdn_router: Arc::new(crate::backend::KdnRouter::new()),
         topology_registry: Arc::new(crate::cluster::ClusterTopologyRegistry::default()),
+        ops: Arc::new(crate::ops::OpsEngine::default()),
     }
 }
 

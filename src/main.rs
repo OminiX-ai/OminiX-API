@@ -31,6 +31,7 @@ mod engines;
 mod handlers;
 mod inference;
 mod model_registry;
+mod ops;
 mod router;
 
 mod model_config;
@@ -280,6 +281,8 @@ async fn main() -> eyre::Result<()> {
         );
     }
 
+    let ops = std::sync::Arc::new(ops::OpsEngine::default());
+
     let state = AppState {
         inference_tx,
         training_tx,
@@ -302,7 +305,37 @@ async fn main() -> eyre::Result<()> {
         model_catalog,
         kdn_router,
         topology_registry,
+        ops,
     };
+
+    if state.ops.config.enabled {
+        let ops_state = state.clone();
+        let interval_secs = state.ops.config.interval_secs.max(5);
+        tracing::info!(
+            interval_secs,
+            primary_model = %state.ops.config.primary_model,
+            escalation_model = %state.ops.config.escalation_model,
+            auto_heal_tier1 = state.ops.config.auto_heal_tier1,
+            "Starting octos-driven autonomous OpsLoop background task"
+        );
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let report = ops::run_ops_loop_cycle_once(&ops_state).await;
+                if report.anomalies_detected > 0 {
+                    tracing::info!(
+                        ts_ms = report.ts_ms,
+                        cluster_epoch = report.cluster_epoch,
+                        anomalies = report.anomalies_detected,
+                        diagnoses = report.diagnoses.len(),
+                        "OpsLoop cycle completed"
+                    );
+                }
+            }
+        });
+    }
 
     #[cfg(unix)]
     if let Some(oasp_sock) = handlers::oasp::resolve_oasp_socket_path() {
@@ -338,6 +371,24 @@ async fn main() -> eyre::Result<()> {
     // advertise IPv4 loopback; concrete IPv4, IPv6, and hostname binds retain
     // their selected host.
     let api_url = discovery_url(&listen_host, config.port);
+    if let Ok(udp_bind) = std::env::var("OMINIX_DISCOVERY_UDP_BIND") {
+        let udp_bind = udp_bind.trim().to_string();
+        if !udp_bind.is_empty() {
+            let advertise = std::env::var("OMINIX_CONTROL_PLANE_ADVERTISE_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| api_url.clone());
+            match cluster::node_agent::spawn_control_plane_udp_beacon(&udp_bind, advertise.clone()).await {
+                Ok((addr, _handle)) => {
+                    tracing::info!(%addr, advertise = %advertise, "Started LAN UDP node discovery beacon");
+                }
+                Err(e) => {
+                    tracing::warn!(bind = %udp_bind, "Failed to start LAN UDP node discovery beacon: {e}");
+                }
+            }
+        }
+    }
     if let Some(home) = std::env::var_os("HOME") {
         let discovery_dir = std::path::Path::new(&home).join(".ominix");
         let _ = std::fs::create_dir_all(&discovery_dir);
@@ -376,8 +427,17 @@ async fn main() -> eyre::Result<()> {
     tracing::info!("  WS     /v1/responses             (OpenAI Responses WebSocket mode)");
     tracing::info!("  WS     /v1/oasp/ws               (OASP/1.0 Open Agentic Session Protocol)");
     tracing::info!("  WS     /v1/ominix/ws             (ADR 0002 ominix-inference/v1 JSON-RPC 2.0)");
+    tracing::info!("  GET    /metrics                  (Prometheus 4-layer cluster telemetry)");
     tracing::info!("  GET    /v1/cluster/state         (ADR 0005 Cluster scheduler telemetry)");
+    tracing::info!("  GET    /v1/cluster/topology      (Dynamic cluster topology snapshot)");
+    tracing::info!("  GET    /v1/cluster/nodes         (Dynamic cluster nodes registry)");
+    tracing::info!("  POST   /v1/cluster/nodes/join    (Zero-downtime node join)");
     tracing::info!("  POST   /v1/cluster/rebalance     (ADR 0005 Cluster rebalance / mode control)");
+    tracing::info!("  GET    /v1/ops/version           (Versioned Ops Control Plane manifest)");
+    tracing::info!("  GET    /v1/ops/topology          (Dashboard topology snapshot + WS /stream)");
+    tracing::info!("  GET    /v1/ops/telemetry         (Dashboard 4-layer telemetry + WS /stream)");
+    tracing::info!("  POST   /v1/ops/agent/diagnose    (octos OpsLoop diagnostic cycle)");
+    tracing::info!("  POST   /v1/ops/agent/chat        (Natural-language AIOps via local Qwen4/DeepSeek)");
     tracing::info!("  --- TTS (model-specific) ---");
     tracing::info!("  POST /v1/audio/tts/qwen3       (Qwen3-TTS preset voices)");
     tracing::info!("  POST /v1/audio/tts/clone        (Qwen3-TTS voice cloning)");
