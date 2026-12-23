@@ -249,6 +249,9 @@ pub struct ModelPolicy {
     pub scale_out_sustain_ms: Option<u64>,
     #[serde(default)]
     pub preferred_nodes: Vec<String>,
+    /// Hard node allowlist: when non-empty, dynamic placement ONLY considers these `node_id`s.
+    #[serde(default)]
+    pub allowed_nodes: Vec<String>,
     #[serde(default)]
     pub static_upstreams: Vec<StaticUpstream>,
     /// Marks a distributed/primary LLM (e.g. `DeepSeek-V4.1-Flash` TP=4) whose active
@@ -674,6 +677,7 @@ launch_cmd = ["qwen4-serve", "--port", "{port}"]
             scale_out_queue_depth: None,
             scale_out_sustain_ms: None,
             preferred_nodes: vec![],
+            allowed_nodes: vec![],
             static_upstreams: vec![],
             is_primary_distributed: false,
             local_in_process: false,

@@ -502,6 +502,7 @@ async fn oasp_multimodal_asr_tts_and_cluster_loading_model_events() {
             scale_out_queue_depth: None,
             scale_out_sustain_ms: None,
             preferred_nodes: vec!["ms004".into()],
+            allowed_nodes: vec![],
             static_upstreams: vec![],
             is_primary_distributed: false,
             local_in_process: false,

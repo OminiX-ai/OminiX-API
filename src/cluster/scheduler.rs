@@ -2554,6 +2554,8 @@ impl ClusterScheduler {
                 .filter(|n| {
                     n.reachable
                         && n.schedulable
+                        && (policy.allowed_nodes.is_empty()
+                            || policy.allowed_nodes.iter().any(|a| a == &n.config.node_id))
                         && (policy.supported_arch.is_empty()
                             || policy
                                 .supported_arch
@@ -3520,6 +3522,7 @@ mod tests {
             scale_out_queue_depth: Some(4),
             scale_out_sustain_ms: Some(60),
             preferred_nodes: vec!["ms004".into(), "ms003".into(), "ms002".into(), "ms001".into()],
+            allowed_nodes: vec![],
             static_upstreams: vec![],
             is_primary_distributed: false,
             local_in_process: false,
@@ -3648,6 +3651,7 @@ mod tests {
                     scale_out_queue_depth: None,
                     scale_out_sustain_ms: None,
                     preferred_nodes: vec![],
+                    allowed_nodes: vec![],
                     static_upstreams: vec![StaticUpstream {
                         replica_id: "ds4f-tp4-0".into(),
                         base_url: format!("http://127.0.0.1:{ds_port}"),
@@ -4297,6 +4301,7 @@ mod tests {
                 scale_out_queue_depth: None,
                 scale_out_sustain_ms: None,
                 preferred_nodes: vec![],
+                allowed_nodes: vec![],
                 static_upstreams: vec![
                     StaticUpstream {
                         replica_id: "pair-a".into(),

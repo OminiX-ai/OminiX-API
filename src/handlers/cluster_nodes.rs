@@ -451,6 +451,7 @@ mod tests {
                 scale_out_queue_depth: None,
                 scale_out_sustain_ms: None,
                 preferred_nodes: vec![],
+                allowed_nodes: vec![],
                 static_upstreams: vec![],
                 is_primary_distributed: false,
                 local_in_process: false,
