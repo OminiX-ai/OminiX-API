@@ -154,11 +154,164 @@ async fn consume_upstream_sse_events(
     cache_write: bool,
     t_submit: Instant,
 ) {
+    // Graceful JSON fallback for non-streaming HTTP workers (e.g., if a worker replies with
+    // `Content-Type: application/json` instead of `text/event-stream` on `/v1/responses`).
+    let is_json = up_resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase().contains("application/json"))
+        .unwrap_or(false);
+
+    if is_json {
+        let outcome = match up_resp.json::<Value>().await {
+            Ok(resp_obj) => {
+                let first_token_ms = t_submit.elapsed().as_millis() as u64;
+                if let Some(outputs) = resp_obj.get("output").and_then(Value::as_array) {
+                    for item in outputs {
+                        match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                            "reasoning" => {
+                                if let Some(summaries) = item.get("summary").and_then(Value::as_array) {
+                                    for s in summaries {
+                                        if let Some(txt) = s.get("text").and_then(Value::as_str) {
+                                            if !txt.is_empty() {
+                                                state
+                                                    .oasp_runtime
+                                                    .emit_task_event(
+                                                        task_id,
+                                                        json!({"type": "task.delta", "kind": "reasoning", "delta": txt}),
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            "message" => {
+                                if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                                    for p in parts {
+                                        if let Some(txt) = p.get("text").and_then(Value::as_str) {
+                                            if !txt.is_empty() {
+                                                state
+                                                    .oasp_runtime
+                                                    .emit_task_event(
+                                                        task_id,
+                                                        json!({"type": "task.delta", "kind": "text", "delta": txt}),
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let is_incomplete = resp_obj["status"].as_str() == Some("incomplete");
+                let output_ctx_id = if cache_write && !is_incomplete {
+                    let cid = next_id("ctx");
+                    let anchor_id = resp_obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let tok_cnt = resp_obj
+                        .pointer("/usage/total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let tier = resp_obj
+                        .pointer("/usage/kv_tier")
+                        .and_then(Value::as_str)
+                        .unwrap_or("l1")
+                        .to_string();
+                    let mut contexts = state.oasp_runtime.contexts.write().await;
+                    if let Some(ref pid) = parent_ctx_id {
+                        if let Some(p) = contexts.get_mut(pid) {
+                            p.children.push(cid.clone());
+                        }
+                    }
+                    contexts.insert(
+                        cid.clone(),
+                        ContextRecord {
+                            ctx_id: cid.clone(),
+                            parent_ctx_id: parent_ctx_id.clone(),
+                            owner_principal: owner_principal.clone(),
+                            shared_with: HashSet::new(),
+                            anchor_id,
+                            model: model.clone(),
+                            token_count: tok_cnt,
+                            tier,
+                            replica_id: replica_id.clone(),
+                            pinned_until_ms: None,
+                            created_at_ms: now_ms(),
+                            children: Vec::new(),
+                        },
+                    );
+                    Some(cid)
+                } else {
+                    None
+                };
+                let total_ms = t_submit.elapsed().as_millis() as u64;
+                let out_toks = resp_obj
+                    .pointer("/usage/output_tokens")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let mut completed_ev = json!({
+                    "type": "task.completed",
+                    "status": resp_obj.get("status").cloned().unwrap_or_else(|| json!("completed")),
+                    "output_ctx_id": output_ctx_id,
+                    "output": resp_obj["output"],
+                    "usage": resp_obj["usage"],
+                    "timing": {
+                        "ttft_ms": first_token_ms,
+                        "total_ms": total_ms,
+                        "decode_ms": 0,
+                        "tok_per_s": if total_ms > 0 && out_toks > 0 { ((out_toks as f64) / (total_ms as f64 / 1000.0) * 10.0).round() / 10.0 } else { 0.0 },
+                    }
+                });
+                if is_incomplete {
+                    completed_ev["incomplete_details"] = resp_obj
+                        .get("incomplete_details")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"reason": "max_output_tokens"}));
+                    completed_ev["finish_reason"] = json!("length");
+                }
+                state
+                    .oasp_runtime
+                    .emit_task_event(task_id, completed_ev)
+                    .await;
+                "completed"
+            }
+            Err(e) => {
+                state
+                    .oasp_runtime
+                    .emit_task_event(
+                        task_id,
+                        json!({
+                            "type": "task.failed",
+                            "code": OaspErrorCode::UpstreamError.as_i32(),
+                            "error_code": "upstream_error",
+                            "message": format!("upstream JSON response parse error: {e}"),
+                        }),
+                    )
+                    .await;
+                "failed"
+            }
+        };
+        state.active_responses.fetch_sub(1, Ordering::Relaxed);
+        state
+            .oasp_runtime
+            .on_task_terminal(state, task_id, outcome)
+            .await;
+        return;
+    }
+
     // Preserve exact UTF-8 byte-boundary lossless SSE framing (`crate::handlers::sse::events`).
     let events = crate::handlers::sse::events(up_resp.bytes_stream());
     tokio::pin!(events);
     let mut first_token_ms: Option<u64> = None;
     let mut outcome = "failed";
+    let mut emitted_terminal = false;
 
     while let Some(event) = events.next().await {
         let ev = match event {
@@ -176,6 +329,7 @@ async fn consume_upstream_sse_events(
                         }),
                     )
                     .await;
+                emitted_terminal = true;
                 break;
             }
         };
@@ -338,6 +492,7 @@ async fn consume_upstream_sse_events(
                     .emit_task_event(task_id, completed_ev)
                     .await;
                 outcome = "completed";
+                emitted_terminal = true;
             }
             "response.cancelled" => {
                 state
@@ -348,6 +503,7 @@ async fn consume_upstream_sse_events(
                     )
                     .await;
                 outcome = "cancelled";
+                emitted_terminal = true;
             }
             "response.failed" => {
                 let sym = ev
@@ -388,9 +544,27 @@ async fn consume_upstream_sse_events(
                         .await;
                     outcome = "failed";
                 }
+                emitted_terminal = true;
             }
             _ => {}
         }
+    }
+
+    // Never leave an OASP WebSocket client hanging until 30s stream timeout if an upstream
+    // closed the connection without sending a terminal SSE event.
+    if !emitted_terminal {
+        state
+            .oasp_runtime
+            .emit_task_event(
+                task_id,
+                json!({
+                    "type": "task.failed",
+                    "code": OaspErrorCode::UpstreamError.as_i32(),
+                    "error_code": "upstream_error",
+                    "message": "upstream stream closed without a terminal response event",
+                }),
+            )
+            .await;
     }
 
     state.active_responses.fetch_sub(1, Ordering::Relaxed);

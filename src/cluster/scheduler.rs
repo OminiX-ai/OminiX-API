@@ -23,7 +23,7 @@ use tokio::sync::{watch, RwLock};
 use crate::backend::{fnv1a_64, select_replica_with_pin, ReplicaRouteView};
 
 use super::node_agent::{
-    NodeAgentClient, NodeStatus, StartWorkerRequest, StopWorkerRequest,
+    NodeAgentClient, NodeStatus, StartWorkerRequest, StopWorkerRequest, WorkerInfo,
 };
 use super::policy::{ClusterConfig, ClusterMode, ModelPolicy, NodeConfig};
 
@@ -485,7 +485,7 @@ impl SchedulerState {
     fn ready_replica_count(&self, model_id: &str) -> usize {
         self.replicas
             .values()
-            .filter(|r| r.model_id == model_id && r.state == ReplicaState::Ready)
+            .filter(|r| r.model_id == model_id && r.state == ReplicaState::Ready && r.healthy)
             .count()
     }
 
@@ -520,6 +520,95 @@ impl SchedulerState {
             }
         }
         total
+    }
+
+    /// Adopt any live `ready` workers reported by `ominix-node` that are not yet tracked
+    /// in `self.replicas` (e.g. surviving across an `ominix-api` hot-reload).
+    fn adopt_reported_workers(&mut self, node_id: &str, workers: &[WorkerInfo], now: u64) {
+        let Some(worker_host) = self
+            .nodes
+            .get(node_id)
+            .map(|n| n.config.resolved_worker_host())
+        else {
+            return;
+        };
+
+        for w in workers {
+            if !w.state.eq_ignore_ascii_case("ready") {
+                continue;
+            }
+            let Some(policy) = self.config.find_model_policy(&w.model_id).cloned() else {
+                continue;
+            };
+            if !policy.enabled || policy.local_in_process {
+                continue;
+            }
+            let already_tracked = self.replicas.values().any(|r| {
+                r.node_id == node_id
+                    && (r.worker_id.as_deref() == Some(w.worker_id.as_str()) || r.port == w.port)
+            });
+            if already_tracked {
+                continue;
+            }
+            let model_replica_count = self
+                .replicas
+                .values()
+                .filter(|r| r.model_id == policy.model_id && r.state != ReplicaState::Evicting)
+                .count();
+            if policy.max_replicas > 0 && model_replica_count >= policy.max_replicas {
+                continue;
+            }
+
+            let seq = REPLICA_SEQ.fetch_add(1, Ordering::Relaxed);
+            let replica_id = format!("{}-{}-{}", policy.model_id, node_id, seq);
+            let base_url = format!("http://{}:{}", worker_host, w.port);
+            let est_wired_gb = if w.est_wired_gb > 0.0 {
+                w.est_wired_gb
+            } else {
+                policy.est_wired_gb
+            };
+            self.replicas.insert(
+                replica_id.clone(),
+                ReplicaRecord {
+                    replica_id: replica_id.clone(),
+                    model_id: policy.model_id.clone(),
+                    node_id: node_id.to_string(),
+                    worker_id: Some(w.worker_id.clone()),
+                    base_url: base_url.clone(),
+                    port: w.port,
+                    token: None,
+                    is_static: false,
+                    state: ReplicaState::Ready,
+                    est_wired_gb,
+                    max_slots: policy.max_slots.max(1),
+                    active_slots: Arc::new(AtomicUsize::new(0)),
+                    remote_active_slots: w.active_slots,
+                    started_at_ms: if w.started_at_ms > 0 {
+                        w.started_at_ms
+                    } else {
+                        now
+                    },
+                    last_used_ms: Arc::new(AtomicU64::new(now)),
+                    prefix_hits: 0,
+                    kv_dir: None,
+                    healthy: true,
+                    consecutive_failures: 0,
+                    discovered_vision: policy.vision
+                        || matches!(policy.modality.as_str(), "vlm" | "ocr"),
+                    discovered_max_model_len: policy.max_model_len,
+                    discovered_max_output_tokens: policy.max_output_tokens,
+                    discovered_topology: None,
+                },
+            );
+            tracing::info!(
+                model = %policy.model_id,
+                replica_id = %replica_id,
+                worker_id = %w.worker_id,
+                node = %node_id,
+                base_url = %base_url,
+                "Adopted pre-existing live worker from node heartbeat"
+            );
+        }
     }
 }
 
@@ -826,6 +915,11 @@ impl ClusterScheduler {
         disk_models: Vec<String>,
     ) {
         let now = now_ms();
+        let node_id = config.node_id.clone();
+        let reported_workers: Vec<WorkerInfo> = status
+            .as_ref()
+            .map(|s| s.workers.clone())
+            .unwrap_or_default();
         let disk_set: HashSet<String> = disk_models.into_iter().collect();
         let mut st = self.inner.write().await;
         if let Some(existing) = st.nodes.get_mut(&config.node_id) {
@@ -856,11 +950,15 @@ impl ClusterScheduler {
                 },
             );
         }
+        if !reported_workers.is_empty() {
+            st.adopt_reported_workers(&node_id, &reported_workers, now);
+        }
     }
 
     /// Update a dynamically joined node's live telemetry from a pushed heartbeat.
     pub async fn record_node_heartbeat_status(&self, node_id: &str, status: NodeStatus) {
         let now = now_ms();
+        let reported_workers = status.workers.clone();
         let mut st = self.inner.write().await;
         if let Some(node) = st.nodes.get_mut(node_id) {
             if let Some(ref hw) = status.hardware {
@@ -876,6 +974,9 @@ impl ClusterScheduler {
             node.last_status = Some(status);
             node.last_heartbeat_ms = now;
             node.reachable = true;
+        }
+        if !reported_workers.is_empty() {
+            st.adopt_reported_workers(node_id, &reported_workers, now);
         }
     }
 
@@ -1579,7 +1680,7 @@ impl ClusterScheduler {
 
                 // 1. Dynamic `/health` probe (2xx -> healthy + topology/vision; 5xx or unreachable -> unhealthy; 404 -> unknown)
                 let health_url = format!("{root}/health");
-                let mut hreq = client.get(&health_url).timeout(Duration::from_millis(400));
+                let mut hreq = client.get(&health_url).timeout(Duration::from_millis(2000));
                 if let Some(ref tok) = token {
                     hreq = hreq.header(AUTHORIZATION, format!("Bearer {tok}"));
                 }
@@ -1703,7 +1804,9 @@ impl ClusterScheduler {
                         rep.consecutive_failures = 0;
                     } else {
                         rep.consecutive_failures = rep.consecutive_failures.saturating_add(1);
-                        rep.healthy = false;
+                        if rep.consecutive_failures >= 3 {
+                            rep.healthy = false;
+                        }
                     }
                 }
                 if upd.vision {
@@ -1728,6 +1831,7 @@ impl ClusterScheduler {
         for (node_id, res) in results {
             match res {
                 Ok(status) => {
+                    let reported_workers = status.workers.clone();
                     let live_worker_ids: HashSet<String> = status
                         .workers
                         .iter()
@@ -1759,6 +1863,10 @@ impl ClusterScheduler {
                             .as_ref()
                             .is_none_or(|wid| live_worker_ids.contains(wid))
                     });
+                    // Adopt any pre-existing live workers surviving across an `ominix-api` restart.
+                    if !reported_workers.is_empty() {
+                        st.adopt_reported_workers(&node_id, &reported_workers, now);
+                    }
                 }
                 Err(err) => {
                     tracing::debug!(node_id = %node_id, error = %err, "ominix-node heartbeat unreachable");
@@ -2331,6 +2439,17 @@ impl ClusterScheduler {
                             (ns.free_reclaimable_gb - policy.est_wired_gb).max(0.0);
                     }
                 }
+                if let Some(existing) = st.replicas.values().find(|r| {
+                    r.node_id == plan.node_id
+                        && r.worker_id.as_deref() == Some(resp.worker.worker_id.as_str())
+                }) {
+                    let existing_id = existing.replica_id.clone();
+                    st.metrics.total_loads += 1;
+                    if is_scale_out {
+                        st.metrics.total_scale_outs += 1;
+                    }
+                    return Ok(existing_id);
+                }
                 st.replicas.insert(
                     replica_id.clone(),
                     ReplicaRecord {
@@ -2421,6 +2540,12 @@ impl ClusterScheduler {
             .find_model_policy(model_id)
             .cloned()
             .ok_or_else(|| ClusterError::UnknownModel(model_id.to_string()))?;
+
+        // Static-only externally supervised models (e.g. TP=4 dsv41-serve) have no dynamic
+        // `launch_cmd`; never attempt to spawn them on an elastic or Ascend node during restart.
+        if policy.launch_cmd.is_empty() {
+            return Err(ClusterError::NodeUnavailable(model_id.to_string()));
+        }
 
         let reachable_node_ids: Vec<String> = {
             let mut ids: Vec<String> = st
