@@ -286,6 +286,10 @@ async fn invoke_octos_cli(
     let api_type = cfg.octos_api_type.as_str();
     let effective_url = format_octos_base_url(base_url, api_type);
     let _ = std::fs::create_dir_all(&cfg.octos_data_dir);
+    // Keep `--cwd` strictly distinct from `--data-dir` (octos rejects `cwd == data_dir`
+    // with `chat_workspace_reserved`) while preventing `.octos-workspace.toml` in the repo root.
+    let work_dir = std::env::temp_dir().join("ominix-octos-ops-workspace");
+    let _ = std::fs::create_dir_all(&work_dir);
 
     let combined_prompt = format!(
         "{system_prompt}\n\nRespond ONLY with the requested JSON object (no markdown fences, no tool calls).\n\nContext:\n{user_prompt}"
@@ -293,6 +297,8 @@ async fn invoke_octos_cli(
 
     let mut cmd = Command::new(octos_bin);
     cmd.arg("chat")
+        .arg("--cwd")
+        .arg(&work_dir)
         .arg("--provider")
         .arg("local")
         .arg("--base-url")
