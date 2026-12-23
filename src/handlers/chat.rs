@@ -94,7 +94,7 @@ pub async fn chat_completions(
         if !claimed_by_sglang && cluster.routes_model(&model_name).await {
             let prefix_key = parsed_val
                 .as_ref()
-                .and_then(crate::cluster::extract_prefix_key_from_chat);
+                .and_then(crate::backend::extract_prefix_key_from_chat);
             let opts = crate::cluster::AcquireOptions {
                 prefix_key,
                 preferred_replica_id: None,
@@ -209,7 +209,7 @@ pub async fn chat_completions(
         if !claimed_by_sglang && state.kdn_router.has_route_for_model(&model_name).await {
             let prefix_key = parsed_val
                 .as_ref()
-                .and_then(crate::cluster::extract_prefix_key_from_chat);
+                .and_then(crate::backend::extract_prefix_key_from_chat);
             let require_vision = raw_bytes.windows(9).any(|w| w == b"image_url")
                 || raw_bytes.windows(11).any(|w| w == b"input_image")
                 || raw_bytes.windows(7).any(|w| w == b"file_id");

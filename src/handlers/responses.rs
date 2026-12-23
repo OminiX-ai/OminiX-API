@@ -693,7 +693,7 @@ async fn try_acquire_cluster_for_responses(
     if !cluster.routes_model(model).await {
         return None;
     }
-    let prefix_key = crate::cluster::extract_prefix_key_from_responses(body);
+    let prefix_key = crate::backend::extract_prefix_key_from_responses(body);
     let sched_class = body
         .pointer("/x_ominix_schedule/class")
         .and_then(Value::as_str)
@@ -843,7 +843,7 @@ pub async fn responses_create(
                 .map(|l| crate::backend::KdnLinkTelemetry::from_inter_node_link(&l));
             let route_req = crate::backend::KdnRouteRequest {
                 model_id: model,
-                prefix_key: crate::cluster::extract_prefix_key_from_responses(&body),
+                prefix_key: crate::backend::extract_prefix_key_from_responses(&body),
                 preferred_replica_id: None,
                 strict_preferred: false,
                 estimated_prompt_tokens: Some(body_len_est),

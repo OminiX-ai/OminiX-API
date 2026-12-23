@@ -20,11 +20,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{watch, RwLock};
 
+use crate::backend::{fnv1a_64, select_replica_with_pin, ReplicaRouteView};
+
 use super::node_agent::{
     NodeAgentClient, NodeStatus, StartWorkerRequest, StopWorkerRequest,
 };
 use super::policy::{ClusterConfig, ClusterMode, ModelPolicy, NodeConfig};
-use super::router::{select_replica, ReplicaRouteView};
 
 static REPLICA_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1978,7 +1979,7 @@ impl ClusterScheduler {
             .prefix_key
             .as_deref()
             .filter(|s| !s.is_empty())
-            .map(|k| crate::cluster::router::fnv1a_64(k.as_bytes()));
+            .map(|k| fnv1a_64(k.as_bytes()));
         let known_owner = prefix_hash.and_then(|ph| {
             st.prefix_owners
                 .get(&(canonical_model.to_string(), ph))
@@ -2026,7 +2027,7 @@ impl ClusterScheduler {
             .collect();
         views.sort_by(|a, b| a.replica_id.cmp(&b.replica_id));
 
-        let selected = crate::cluster::router::select_replica_with_pin(
+        let selected = select_replica_with_pin(
             &views,
             opts.prefix_key.as_deref(),
             opts.preferred_replica_id.as_deref(),

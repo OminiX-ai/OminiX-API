@@ -9,10 +9,8 @@ use oasp_sdk::OaspErrorCode;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use crate::backend::KdnRouteRequest;
-use crate::cluster::{
-    extract_prefix_key_from_oasp, AcquireOptions, AdmissionEventCallback, AdmissionStatus,
-};
+use crate::backend::{extract_prefix_key_from_oasp, KdnRouteRequest};
+use crate::cluster::{AcquireOptions, AdmissionEventCallback, AdmissionStatus};
 use crate::handlers::responses::should_use_upstream;
 use crate::state::AppState;
 

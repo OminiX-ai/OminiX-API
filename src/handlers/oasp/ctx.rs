@@ -5,8 +5,8 @@ use oasp_sdk::OaspErrorCode;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use crate::backend::KdnRouteRequest;
-use crate::cluster::{extract_prefix_key_from_oasp, AcquireOptions};
+use crate::backend::{extract_prefix_key_from_oasp, KdnRouteRequest};
+use crate::cluster::AcquireOptions;
 use crate::handlers::responses::{execute_responses_local, should_use_upstream};
 use crate::state::AppState;
 
