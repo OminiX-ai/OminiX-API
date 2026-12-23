@@ -320,13 +320,36 @@ SSE event names: `telemetry`, `ops_event`.
     "active_responses": 1,
     "stored_responses": 12,
     "oasp": {
+      "engine_epoch_id": "ep_1766450000_1234",
       "contexts_total": 8,
-      "contexts_pinned": 2,
+      "pinned_contexts": 2,
       "tasks_total": 24,
       "tasks_active": 1,
+      "tasks_completed": 23,
+      "tasks_failed": 0,
+      "tasks_cancelled": 0,
       "groups_total": 1,
-      "replay_events_stored": 64
-    }
+      "groups_open": 0
+    },
+    "traces": [
+      {
+        "task_id": "task_1",
+        "session_id": "agent-session-01",
+        "ctx_id": "ctx_1",
+        "group_id": "grp_1",
+        "model": "DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp",
+        "modality": "llm",
+        "replica_id": "dsv41-ms001-static",
+        "status": "completed",
+        "ttft_ms": 42,
+        "total_ms": 680,
+        "prompt_tokens": 1024,
+        "completion_tokens": 128,
+        "cached_tokens": 768,
+        "created_at_ms": 1766450000000,
+        "updated_at_ms": 1766450000680
+      }
+    ]
   }
 }
 ```

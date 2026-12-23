@@ -14,7 +14,7 @@ use tokio::sync::{broadcast, RwLock};
 
 use super::node_agent::{
     DiskModelRecord, HardwareFingerprint, MemoryTelemetry, NodeHeartbeatPayload, NodeJoinPayload,
-    WorkerInfo,
+    NodeStatus, WorkerInfo,
 };
 use super::policy::{ClusterConfig, NodeConfig};
 
@@ -312,6 +312,106 @@ impl ClusterTopologyRegistry {
             self.bump_and_broadcast().await;
         }
         Ok(updated)
+    }
+
+    /// Mirror live telemetry polled by `ClusterScheduler` (`GET /node/status`) into the
+    /// topology registry so `/v1/ops/topology`, `/v1/ops/telemetry`, and `/metrics` reflect
+    /// real `wired_gb`, `free_reclaimable_gb`, `workers`, and `disk_models` for both static
+    /// (`cluster.json`) and dynamically joined nodes.
+    pub async fn sync_polled_node_status(&self, node_id: &str, status: &NodeStatus) -> bool {
+        let now = now_ms();
+        let (found, structural_change) = {
+            let mut inner = self.inner.write().await;
+            let Some(node) = inner.nodes.get_mut(node_id) else {
+                return false;
+            };
+            let prev_state = node.state;
+            let prev_workers: Vec<String> =
+                node.workers.iter().map(|w| w.worker_id.clone()).collect();
+            let prev_disk_models: Vec<String> = node
+                .disk_models
+                .iter()
+                .map(|m| m.model_id.clone())
+                .collect();
+
+            // Support both modern `NodeStatus.memory` payloads and older `ominix-node` builds
+            // that only populate top-level `total_mem_gb` / `wired_gb` / `free_reclaimable_gb`.
+            let mem = if status.memory.total_gb > 0.0
+                || status.memory.wired_gb > 0.0
+                || status.memory.free_reclaimable_gb > 0.0
+            {
+                status.memory.clone()
+            } else {
+                MemoryTelemetry {
+                    total_gb: status.total_mem_gb.max(node.hardware.total_mem_gb),
+                    wired_gb: status.wired_gb,
+                    active_gb: status.active_gb,
+                    free_gb: status.free_reclaimable_gb,
+                    free_reclaimable_gb: status.free_reclaimable_gb,
+                    ..MemoryTelemetry::default()
+                }
+            };
+
+            node.memory = mem;
+            node.gpu_util_pct = status.gpu_util_pct;
+            node.workers = status.workers.clone();
+            if !status.disk_models.is_empty() {
+                node.disk_models = status.disk_models.clone();
+            }
+            if let Some(ref hw) = status.hardware {
+                node.hardware = hw.clone();
+            } else if status.total_mem_gb > 0.0 {
+                node.hardware.total_mem_gb = status.total_mem_gb;
+            }
+            node.last_heartbeat_ms = if status.ts_ms > 0 { status.ts_ms } else { now };
+            if matches!(
+                node.state,
+                NodeLifecycleState::Joining | NodeLifecycleState::Offline
+            ) {
+                node.state = NodeLifecycleState::Ready;
+            }
+
+            let new_workers: Vec<String> =
+                node.workers.iter().map(|w| w.worker_id.clone()).collect();
+            let new_disk_models: Vec<String> = node
+                .disk_models
+                .iter()
+                .map(|m| m.model_id.clone())
+                .collect();
+            let changed = prev_state != node.state
+                || prev_workers != new_workers
+                || prev_disk_models != new_disk_models;
+            (true, changed)
+        };
+
+        if structural_change {
+            self.bump_and_broadcast().await;
+        }
+        found
+    }
+
+    /// Mark a polled node as `Offline` when repeated `/node/status` polls fail,
+    /// without overriding explicit operator `Cordoned` / `Draining` states.
+    pub async fn mark_polled_node_unreachable(&self, node_id: &str) -> bool {
+        let changed = {
+            let mut inner = self.inner.write().await;
+            let Some(node) = inner.nodes.get_mut(node_id) else {
+                return false;
+            };
+            if matches!(
+                node.state,
+                NodeLifecycleState::Ready | NodeLifecycleState::Joining
+            ) {
+                node.state = NodeLifecycleState::Offline;
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.bump_and_broadcast().await;
+        }
+        changed
     }
 
     /// Cordon or uncordon a node (`Ready <-> Cordoned`).

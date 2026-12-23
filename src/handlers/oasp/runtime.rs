@@ -31,6 +31,31 @@ pub struct OaspRuntimeStats {
     pub groups_open: usize,
 }
 
+/// Real live OASP session/task/context trace summary exposed in `/v1/ops/telemetry` (`l4_agent.traces`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OaspTraceSummary {
+    pub task_id: String,
+    pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctx_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    pub model: String,
+    pub modality: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replica_id: Option<String>,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_ms: Option<u64>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cached_tokens: u64,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
 /// Cluster-scoped OASP/1.0-draft runtime shared across all WebSocket and UDS connections.
 pub struct OaspRuntime {
     pub engine_epoch_id: String,
@@ -111,6 +136,78 @@ impl OaspRuntime {
         }
     }
 
+    /// Return real recent OASP task & standalone context traces, ordered newest-first.
+    /// Returns an empty `Vec` when no OASP tasks or contexts have been created yet.
+    pub async fn recent_traces(&self, limit: usize) -> Vec<OaspTraceSummary> {
+        let mut traces = Vec::new();
+        let mut seen_ctx_ids: HashSet<String> = HashSet::new();
+
+        {
+            let tasks = self.tasks.read().await;
+            for t in tasks.values() {
+                let ctx_id = t.output_ctx_id.clone().or_else(|| t.input_ctx_id.clone());
+                if let Some(ref cid) = t.output_ctx_id {
+                    seen_ctx_ids.insert(cid.clone());
+                }
+                if let Some(ref cid) = t.input_ctx_id {
+                    seen_ctx_ids.insert(cid.clone());
+                }
+                traces.push(OaspTraceSummary {
+                    task_id: t.task_id.clone(),
+                    session_id: t.session_id.clone(),
+                    ctx_id,
+                    group_id: t.group_id.clone(),
+                    model: t.model.clone(),
+                    modality: t.modality.clone(),
+                    replica_id: t.replica_id.clone(),
+                    status: t.state.clone(),
+                    ttft_ms: t.ttft_ms,
+                    total_ms: t.total_ms,
+                    prompt_tokens: t.prompt_tokens,
+                    completion_tokens: t.completion_tokens,
+                    cached_tokens: t.cached_tokens,
+                    created_at_ms: t.created_at_ms,
+                    updated_at_ms: t.updated_at_ms,
+                });
+            }
+        }
+
+        // Also surface standalone `ctx.fork` warm-up contexts that are not yet attached to a task.
+        {
+            let ctxs = self.contexts.read().await;
+            for c in ctxs.values() {
+                if seen_ctx_ids.contains(&c.ctx_id) {
+                    continue;
+                }
+                traces.push(OaspTraceSummary {
+                    task_id: c.ctx_id.clone(),
+                    session_id: c.owner_principal.clone(),
+                    ctx_id: Some(c.ctx_id.clone()),
+                    group_id: None,
+                    model: c.model.clone(),
+                    modality: "context".to_string(),
+                    replica_id: Some(c.replica_id.clone()),
+                    status: "context_ready".to_string(),
+                    ttft_ms: None,
+                    total_ms: None,
+                    prompt_tokens: c.token_count,
+                    completion_tokens: 0,
+                    cached_tokens: c.token_count,
+                    created_at_ms: c.created_at_ms,
+                    updated_at_ms: c.created_at_ms,
+                });
+            }
+        }
+
+        traces.sort_by(|a, b| {
+            b.created_at_ms
+                .cmp(&a.created_at_ms)
+                .then_with(|| b.task_id.cmp(&a.task_id))
+        });
+        traces.truncate(limit);
+        traces
+    }
+
     pub(super) async fn lookup_idempotent(
         &self,
         principal: &str,
@@ -164,8 +261,10 @@ impl OaspRuntime {
         if let Some(ref gid) = rec.group_id {
             event_body["group_id"] = json!(gid);
         }
+        let ev_ts = now_ms();
         event_body["seq"] = json!(seq);
-        event_body["ts_ms"] = json!(now_ms());
+        event_body["ts_ms"] = json!(ev_ts);
+        rec.updated_at_ms = ev_ts;
 
         if let Some(ev_type) = event_body.get("type").and_then(Value::as_str) {
             rec.state = match ev_type {
@@ -182,6 +281,45 @@ impl OaspRuntime {
                 _ => rec.state.as_str(),
             }
             .to_string();
+
+            if ev_type == "task.delta" && rec.ttft_ms.is_none() {
+                rec.ttft_ms = Some(ev_ts.saturating_sub(rec.created_at_ms));
+            }
+            if ev_type == "task.completed" {
+                if let Some(cid) = event_body.get("output_ctx_id").and_then(Value::as_str) {
+                    rec.output_ctx_id = Some(cid.to_string());
+                }
+                if let Some(ttft) = event_body.pointer("/timing/ttft_ms").and_then(Value::as_u64) {
+                    rec.ttft_ms = Some(ttft);
+                }
+                if let Some(total) = event_body.pointer("/timing/total_ms").and_then(Value::as_u64) {
+                    rec.total_ms = Some(total);
+                }
+                if let Some(usage) = event_body.get("usage") {
+                    if let Some(pt) = usage
+                        .get("input_tokens")
+                        .or_else(|| usage.get("prompt_tokens"))
+                        .and_then(Value::as_u64)
+                    {
+                        rec.prompt_tokens = pt;
+                    }
+                    if let Some(ct) = usage
+                        .get("output_tokens")
+                        .or_else(|| usage.get("completion_tokens"))
+                        .and_then(Value::as_u64)
+                    {
+                        rec.completion_tokens = ct;
+                    }
+                    if let Some(cached) = usage
+                        .get("prompt_cache_hit_tokens")
+                        .or_else(|| usage.pointer("/input_tokens_details/cached_tokens"))
+                        .or_else(|| usage.pointer("/prompt_tokens_details/cached_tokens"))
+                        .and_then(Value::as_u64)
+                    {
+                        rec.cached_tokens = cached;
+                    }
+                }
+            }
         }
 
         // Bounded ring buffer: evict oldest event once capacity is exceeded and advance `earliest_seq`.

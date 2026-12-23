@@ -22,11 +22,14 @@ mod transport;
 mod types;
 
 pub use dispatch::handle_oasp_frame;
+#[allow(unused_imports)]
 pub use oasp_sdk::{
     DEFAULT_PROFILES as OASP_SUPPORTED_PROFILES, GroupPolicy, OASP_PROTOCOL_VERSION,
 };
-pub use runtime::{build_oasp_engine_state, OaspRuntime, OaspRuntimeStats};
+#[allow(unused_imports)]
+pub use runtime::{build_oasp_engine_state, OaspRuntime, OaspRuntimeStats, OaspTraceSummary};
 pub use transport::{oasp_ws, resolve_oasp_socket_path};
 #[cfg(unix)]
 pub use transport::spawn_oasp_uds_listener;
+#[allow(unused_imports)]
 pub use types::{ContextRecord, GroupRecord, PrincipalContext, TaskRecord};

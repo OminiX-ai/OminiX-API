@@ -50,6 +50,11 @@ async fn main() -> eyre::Result<()> {
     if let Some(id) = parse_arg(&args, "--node-id") {
         cfg.node_id = id;
     }
+    if let Some(models_dir) = parse_arg(&args, "--models-dir") {
+        if !models_dir.trim().is_empty() {
+            std::env::set_var("OMINIX_MODELS_DIR", models_dir.trim());
+        }
+    }
 
     let listen_host = parse_arg(&args, "--host")
         .or_else(|| std::env::var("OMINIX_NODE_HOST").ok())
@@ -106,6 +111,7 @@ async fn main() -> eyre::Result<()> {
         free_reclaimable_gb = format!("{:.1}", initial.free_reclaimable_gb),
         total_mem_gb = format!("{:.1}", initial.total_mem_gb),
         hard_wired_gb = format!("{:.1}", cfg.hard_wired_gb),
+        disk_models = initial.disk_models.len(),
         "Starting ominix-node daemon"
     );
 

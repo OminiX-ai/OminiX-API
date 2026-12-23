@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{KdnDataPlaneMetrics, KdnReplicaSnapshot, KdnRouterMetrics};
 use crate::cluster::{ClusterPod, InterNodeLink, NodeLifecycleState};
-use crate::handlers::oasp::OaspRuntimeStats;
+use crate::handlers::oasp::{OaspRuntimeStats, OaspTraceSummary};
 use crate::state::AppState;
 
 use super::{now_ms, IncidentSeverity, OPS_API_VERSION};
@@ -61,6 +61,8 @@ pub struct L4AgentLayer {
     pub active_responses: usize,
     pub stored_responses: usize,
     pub oasp: OaspRuntimeStats,
+    /// Real live OASP session/task/context traces (empty `[]` when no OASP sessions have run yet).
+    pub traces: Vec<OaspTraceSummary>,
 }
 
 /// Complete 4-layer observability snapshot served by `GET /v1/ops/telemetry` and WS stream.
@@ -119,6 +121,7 @@ pub async fn collect_telemetry_snapshot(state: &AppState) -> TelemetrySnapshot {
     let active_responses = state.active_responses.load(Ordering::Relaxed);
     let stored_responses = state.response_store.read().await.len();
     let oasp = state.oasp_runtime.stats_snapshot().await;
+    let traces = state.oasp_runtime.recent_traces(50).await;
 
     TelemetrySnapshot {
         api_version: OPS_API_VERSION.to_string(),
@@ -151,6 +154,7 @@ pub async fn collect_telemetry_snapshot(state: &AppState) -> TelemetrySnapshot {
             active_responses,
             stored_responses,
             oasp,
+            traces,
         },
     }
 }

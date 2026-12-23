@@ -321,6 +321,7 @@ struct NodeRuntimeState {
     last_status: Option<NodeStatus>,
     last_heartbeat_ms: u64,
     reachable: bool,
+    consecutive_poll_failures: u32,
     /// False when a node is cordoned, draining, or marked offline by dynamic lifecycle ops.
     schedulable: bool,
     /// Accelerator architecture reported by node hardware fingerprint (`mlx | ascend | cuda | cpu`).
@@ -409,6 +410,7 @@ impl SchedulerState {
                     last_status: None,
                     last_heartbeat_ms: 0,
                     reachable: true,
+                    consecutive_poll_failures: 0,
                     schedulable: true,
                     arch: "mlx".to_string(),
                     disk_models: HashSet::new(),
@@ -551,6 +553,7 @@ pub struct ClusterScheduler {
     inner: RwLock<SchedulerState>,
     agent_client: NodeAgentClient,
     upstream_client: reqwest::Client,
+    topology_registry: std::sync::RwLock<Option<Arc<super::ClusterTopologyRegistry>>>,
 }
 
 impl ClusterScheduler {
@@ -569,7 +572,24 @@ impl ClusterScheduler {
             inner: RwLock::new(SchedulerState::new(config)),
             agent_client: NodeAgentClient::new(),
             upstream_client,
+            topology_registry: std::sync::RwLock::new(None),
         })
+    }
+
+    /// Attach the global [`ClusterTopologyRegistry`] so polled node telemetry (`wired_gb`,
+    /// `free_reclaimable_gb`, `workers`, `disk_models`, and reachability) mirrors live into
+    /// `/v1/ops/topology`, `/v1/ops/telemetry`, and `/metrics`.
+    pub fn attach_topology_registry(&self, registry: Arc<super::ClusterTopologyRegistry>) {
+        if let Ok(mut guard) = self.topology_registry.write() {
+            *guard = Some(registry);
+        }
+    }
+
+    fn attached_topology_registry(&self) -> Option<Arc<super::ClusterTopologyRegistry>> {
+        self.topology_registry
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     /// Spawn background heartbeat poller & idle/proactive eviction maintenance loop.
@@ -669,6 +689,7 @@ impl ClusterScheduler {
                             last_status: None,
                             last_heartbeat_ms: 0,
                             reachable: false,
+                            consecutive_poll_failures: 0,
                             schedulable: true,
                             arch: "mlx".to_string(),
                             disk_models: HashSet::new(),
@@ -827,6 +848,7 @@ impl ClusterScheduler {
                     last_status: status,
                     last_heartbeat_ms: now,
                     reachable: true,
+                    consecutive_poll_failures: 0,
                     schedulable: true,
                     arch,
                     disk_models: disk_set,
@@ -1701,6 +1723,8 @@ impl ClusterScheduler {
                 }
             }
         }
+        let mut topo_synced: Vec<(String, NodeStatus)> = Vec::new();
+        let mut topo_unreachable: Vec<String> = Vec::new();
         for (node_id, res) in results {
             match res {
                 Ok(status) => {
@@ -1710,9 +1734,21 @@ impl ClusterScheduler {
                         .map(|w| w.worker_id.clone())
                         .collect();
                     if let Some(n) = st.nodes.get_mut(&node_id) {
+                        if let Some(ref hw) = status.hardware {
+                            n.arch = hw.arch.clone();
+                        }
+                        if !status.disk_models.is_empty() {
+                            n.disk_models = status
+                                .disk_models
+                                .iter()
+                                .map(|d| d.model_id.clone())
+                                .collect();
+                        }
+                        topo_synced.push((node_id.clone(), status.clone()));
                         n.last_status = Some(status);
                         n.last_heartbeat_ms = now;
                         n.reachable = true;
+                        n.consecutive_poll_failures = 0;
                     }
                     // Reconcile dead dynamic replicas whose worker exited unexpectedly on this node.
                     st.replicas.retain(|_, r| {
@@ -1728,6 +1764,11 @@ impl ClusterScheduler {
                     tracing::debug!(node_id = %node_id, error = %err, "ominix-node heartbeat unreachable");
                     if let Some(n) = st.nodes.get_mut(&node_id) {
                         n.reachable = false;
+                        n.consecutive_poll_failures =
+                            n.consecutive_poll_failures.saturating_add(1);
+                        if n.consecutive_poll_failures >= 2 {
+                            topo_unreachable.push(node_id);
+                        }
                     }
                 }
             }
@@ -1736,6 +1777,18 @@ impl ClusterScheduler {
         for (rid, active) in primary_slots {
             if let Some(rep) = st.replicas.get_mut(&rid) {
                 rep.remote_active_slots = active;
+            }
+        }
+        drop(st);
+
+        // Mirror polled node telemetry & reachability into global TopologyRegistry
+        // so `/v1/ops/topology`, `/v1/ops/telemetry`, and `/metrics` stay live.
+        if let Some(reg) = self.attached_topology_registry() {
+            for (node_id, status) in topo_synced {
+                reg.sync_polled_node_status(&node_id, &status).await;
+            }
+            for node_id in topo_unreachable {
+                reg.mark_polled_node_unreachable(&node_id).await;
             }
         }
     }

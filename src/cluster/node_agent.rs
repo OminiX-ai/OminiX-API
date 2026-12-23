@@ -576,25 +576,50 @@ pub fn scan_local_disk_models(dirs: &[std::path::PathBuf]) -> Vec<DiskModelRecor
             let cfg_path = path.join("config.json");
             let mut has_safetensors = false;
             let mut has_gguf = false;
+            let mut has_model_marker = cfg_path.is_file()
+                || path.join("tokenizer.json").is_file()
+                || path.join("model.safetensors.index.json").is_file();
             let mut total_bytes = 0u64;
             if let Ok(files) = std::fs::read_dir(&path) {
                 for f in files.flatten() {
                     let fp = f.path();
-                    if let Ok(meta) = f.metadata() {
+                    if let Ok(meta) = std::fs::metadata(&fp) {
                         if meta.is_file() {
                             total_bytes = total_bytes.saturating_add(meta.len());
-                        }
-                    }
-                    if let Some(ext) = fp.extension().and_then(|e| e.to_str()) {
-                        match ext {
-                            "safetensors" => has_safetensors = true,
-                            "gguf" => has_gguf = true,
-                            _ => {}
+                            if let Some(ext) = fp.extension().and_then(|e| e.to_str()) {
+                                match ext {
+                                    "safetensors" => has_safetensors = true,
+                                    "gguf" => has_gguf = true,
+                                    "mlx" | "npz" | "bin" => has_model_marker = true,
+                                    _ => {}
+                                }
+                            }
+                        } else if meta.is_dir() {
+                            // Inspect 1 level deep (e.g., nested weights/ or checkpoints/ dirs)
+                            if let Ok(subfiles) = std::fs::read_dir(&fp) {
+                                for sf in subfiles.flatten() {
+                                    let sfp = sf.path();
+                                    if let Ok(smeta) = std::fs::metadata(&sfp) {
+                                        if smeta.is_file() {
+                                            total_bytes = total_bytes.saturating_add(smeta.len());
+                                            if let Some(ext) =
+                                                sfp.extension().and_then(|e| e.to_str())
+                                            {
+                                                match ext {
+                                                    "safetensors" => has_safetensors = true,
+                                                    "gguf" => has_gguf = true,
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-            if !cfg_path.is_file() && !has_safetensors && !has_gguf {
+            if !has_model_marker && !has_safetensors && !has_gguf {
                 continue;
             }
             let (context_window, has_vision) = if cfg_path.is_file() {
@@ -1370,18 +1395,47 @@ impl NodeAgentClient {
     }
 }
 
-fn configured_model_dirs_from_env() -> Option<Vec<std::path::PathBuf>> {
-    let raw = std::env::var("OMINIX_NODE_MODEL_DIRS").ok()?;
-    let dirs: Vec<std::path::PathBuf> = raw
-        .split(':')
+fn parse_dir_list(raw: &str) -> Vec<std::path::PathBuf> {
+    raw.split([':', ','])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
-        .collect();
-    if dirs.is_empty() {
+        .collect()
+}
+
+pub fn configured_model_dirs_from_env() -> Option<Vec<std::path::PathBuf>> {
+    for key in ["OMINIX_NODE_MODEL_DIRS", "OMINIX_MODELS_DIR", "MODELS_DIR"] {
+        if let Ok(raw) = std::env::var(key) {
+            let trimmed = raw.trim();
+            if matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "none" | "off" | "0" | "disabled"
+            ) {
+                return None;
+            }
+            let dirs = parse_dir_list(trimmed);
+            if !dirs.is_empty() {
+                return Some(dirs);
+            }
+        }
+    }
+
+    // Default well-known local model cache directories when present on this host.
+    let mut defaults = Vec::new();
+    let shared = std::path::PathBuf::from("/Users/Shared/models");
+    if shared.is_dir() {
+        defaults.push(shared);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let user_models = std::path::PathBuf::from(home).join(".OminiX/models");
+        if user_models.is_dir() {
+            defaults.push(user_models);
+        }
+    }
+    if defaults.is_empty() {
         None
     } else {
-        Some(dirs)
+        Some(defaults)
     }
 }
 

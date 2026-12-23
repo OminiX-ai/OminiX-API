@@ -1281,4 +1281,405 @@ mod tests {
         inf_task.abort();
         api_task.abort();
     }
+
+    #[tokio::test]
+    async fn polled_cluster_node_telemetry_mirrors_into_ops_topology_and_telemetry() {
+        use crate::cluster::node_agent::{
+            build_node_agent_router, scan_local_disk_models, NodeAgentConfig, NodeAgentRuntime,
+        };
+        use crate::cluster::policy::{ClusterConfig, NodeConfig};
+        use crate::cluster::ClusterScheduler;
+
+        // 1. Verify real disk model scanning handles config.json + safetensors + vision detection.
+        let models_dir = tempfile::tempdir().unwrap();
+        let ds_dir = models_dir.path().join("DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp");
+        std::fs::create_dir_all(&ds_dir).unwrap();
+        std::fs::write(
+            ds_dir.join("config.json"),
+            r#"{"max_position_embeddings": 131072, "vision_config": {"hidden_size": 1152}}"#,
+        )
+        .unwrap();
+        std::fs::write(ds_dir.join("model-00001.safetensors"), b"dummy-weights").unwrap();
+        let scanned = scan_local_disk_models(&[models_dir.path().to_path_buf()]);
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].model_id, "DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp");
+        assert_eq!(scanned[0].context_window, Some(131_072));
+        assert!(scanned[0].has_vision);
+
+        // 2. Start a real `NodeAgentRuntime` for `ms002` reporting 158.11 GiB wired memory.
+        let node_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let node_rt = Arc::new(NodeAgentRuntime::with_hooks(
+            NodeAgentConfig {
+                node_id: "ms002".into(),
+                advertise_host: "127.0.0.1".into(),
+                port_range_start: 8030,
+                port_range_end: 8050,
+                total_mem_gb: Some(256.0),
+                hard_wired_gb: 200.0,
+                token: None,
+            },
+            Arc::new(|_| MemoryTelemetry {
+                total_gb: 256.0,
+                wired_gb: 158.11,
+                active_gb: 30.2,
+                free_gb: 62.4,
+                free_reclaimable_gb: 62.4,
+                ..MemoryTelemetry::default()
+            }),
+            None,
+        ));
+        let node_acc = TcpListener::new(format!("127.0.0.1:{node_port}"))
+            .bind()
+            .await;
+        let node_task = tokio::spawn(async move {
+            Server::new(node_acc)
+                .serve(build_node_agent_router(node_rt))
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let dead_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+
+        let mut cfg = ClusterConfig::default();
+        cfg.nodes = vec![
+            NodeConfig {
+                node_id: "ms002".into(),
+                agent_url: format!("http://127.0.0.1:{node_port}"),
+                worker_host: Some("127.0.0.1".into()),
+                total_mem_gb: 256.0,
+                soft_wired_gb: Some(185.0),
+                hard_wired_gb: Some(200.0),
+                port_range_start: 8030,
+                port_range_end: 8050,
+                token: None,
+                roles: vec!["deepseek".into()],
+                dedicated_elastic: false,
+                preference_penalty_gb: 0.0,
+            },
+            NodeConfig {
+                node_id: "ms003".into(),
+                agent_url: format!("http://127.0.0.1:{dead_port}"),
+                worker_host: Some("127.0.0.1".into()),
+                total_mem_gb: 256.0,
+                soft_wired_gb: Some(185.0),
+                hard_wired_gb: Some(200.0),
+                port_range_start: 8030,
+                port_range_end: 8050,
+                token: None,
+                roles: vec!["deepseek".into()],
+                dedicated_elastic: false,
+                preference_penalty_gb: 0.0,
+            },
+        ];
+
+        let topo = Arc::new(ClusterTopologyRegistry::default());
+        topo.seed_from_cluster_config(&cfg).await;
+        // Also join a dynamic node to verify polling static nodes preserves dynamic nodes!
+        topo.join_node(NodeJoinPayload {
+            node_id: "dyn-ms005".into(),
+            agent_url: "http://127.0.0.1:18995".into(),
+            worker_host: Some("127.0.0.1".into()),
+            token: None,
+            roles: vec!["elastic".into()],
+            dedicated_elastic: true,
+            preference_penalty_gb: 0.0,
+            port_range_start: 8060,
+            port_range_end: 8080,
+            soft_wired_gb: Some(185.0),
+            hard_wired_gb: Some(200.0),
+            hardware: HardwareFingerprint {
+                arch: "mlx".into(),
+                chip: "Apple M3 Ultra".into(),
+                device_count: 1,
+                total_mem_gb: 256.0,
+                ..HardwareFingerprint::default()
+            },
+            memory: MemoryTelemetry {
+                total_gb: 256.0,
+                wired_gb: 42.5,
+                free_reclaimable_gb: 190.0,
+                ..MemoryTelemetry::default()
+            },
+            disk_models: vec![],
+            workers: vec![],
+        })
+        .await
+        .unwrap();
+
+        // Before polling, seeded ms002 has wired_gb == 0.0.
+        assert_eq!(topo.get_node("ms002").await.unwrap().memory.wired_gb, 0.0);
+
+        let sched = ClusterScheduler::new(cfg);
+        sched.attach_topology_registry(topo.clone());
+        sched.refresh_node_telemetry().await;
+
+        let (inf_tx, _) = mpsc::channel::<InferenceRequest>(2);
+        let (tr_tx, _) = mpsc::channel(1);
+        let (pr_tx, _) = broadcast::channel(1);
+        let (dl_tx, _) = mpsc::channel(1);
+        let (dlp_tx, _) = broadcast::channel(1);
+        let state = AppState {
+            inference_tx: inf_tx,
+            training_tx: tr_tx,
+            progress_tx: pr_tx,
+            cancel_flag: Default::default(),
+            download_tx: dl_tx,
+            download_progress_tx: dlp_tx,
+            download_cancel_flags: Default::default(),
+            server_config: Arc::new(ServerConfig::default()),
+            sglang_router: None,
+            ascend_config: None,
+            ascend_tts_backend: None,
+            response_store: Arc::new(RwLock::new(ResponseStore::default())),
+            responses_upstream: None,
+            active_responses: Arc::new(AtomicUsize::new(0)),
+            oasp_runtime: Arc::new(crate::handlers::oasp::OaspRuntime::default()),
+            cluster: Some(sched.clone()),
+            model_catalog: Arc::new(ModelCatalog::new()),
+            kdn_router: Arc::new(KdnRouter::new()),
+            topology_registry: topo.clone(),
+            ops: Arc::new(OpsEngine::new(OpsLoopConfig {
+                octos_bin: None,
+                ..OpsLoopConfig::default()
+            })),
+        };
+
+        let api_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let api_acc = TcpListener::new(format!("127.0.0.1:{api_port}")).bind().await;
+        let api_task = tokio::spawn(async move {
+            Server::new(api_acc)
+                .serve(crate::router::build_router(state))
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{api_port}");
+
+        // Verify /v1/ops/topology reflects real polled wired_gb & preserves dynamic dyn-ms005!
+        let topo_json: Value = client
+            .get(format!("{base}/v1/ops/topology"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let nodes = topo_json["nodes"].as_array().unwrap();
+        assert_eq!(nodes.len(), 3);
+        let ms002 = nodes.iter().find(|n| n["node_id"] == "ms002").unwrap();
+        assert_eq!(ms002["state"], "ready");
+        assert!((ms002["memory"]["wired_gb"].as_f64().unwrap() - 158.11).abs() < 0.01);
+        assert!((ms002["memory"]["free_reclaimable_gb"].as_f64().unwrap() - 62.4).abs() < 0.01);
+
+        // Verify /v1/ops/telemetry reflects real polled wired_gb AND empty traces array initially!
+        let telem_json: Value = client
+            .get(format!("{base}/v1/ops/telemetry"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let t_ms002 = telem_json["l1_hardware"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["node_id"] == "ms002")
+            .unwrap();
+        assert!((t_ms002["wired_gb"].as_f64().unwrap() - 158.11).abs() < 0.01);
+        assert_eq!(telem_json["l4_agent"]["traces"].as_array().unwrap().len(), 0);
+
+        // Verify /metrics mirrors real polled wired_gb!
+        let prom = client
+            .get(format!("{base}/metrics"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(prom.contains("ominix_node_wired_gib{node=\"ms002\"} 158.11"));
+
+        // A second poll pushes unreachable `ms003` to `offline`, while `ms002` and dynamic `dyn-ms005` stay `ready`!
+        sched.refresh_node_telemetry().await;
+        assert_eq!(
+            topo.get_node("ms003").await.unwrap().state,
+            crate::cluster::NodeLifecycleState::Offline
+        );
+        assert_eq!(
+            topo.get_node("ms002").await.unwrap().state,
+            crate::cluster::NodeLifecycleState::Ready
+        );
+        assert_eq!(
+            topo.get_node("dyn-ms005").await.unwrap().state,
+            crate::cluster::NodeLifecycleState::Ready
+        );
+
+        node_task.abort();
+        api_task.abort();
+    }
+
+    #[tokio::test]
+    async fn oasp_live_session_traces_exposed_in_ops_telemetry() {
+        use crate::handlers::oasp::{handle_oasp_frame, PrincipalContext};
+        use crate::types::{ChatChoice, ChatCompletionResponse, ChatMessage, ChatUsage};
+
+        let (inf_tx, mut inf_rx) = mpsc::channel::<InferenceRequest>(8);
+        let worker_task = tokio::spawn(async move {
+            while let Some(req) = inf_rx.recv().await {
+                if let InferenceRequest::Chat { response_tx, .. } = req {
+                    let _ = response_tx.send(Ok(ChatCompletionResponse {
+                        id: "chatcmpl-oasp-trace".into(),
+                        object: "chat.completion".into(),
+                        created: 1,
+                        model: "Qwen4-35B-A3B-oQ4e-mtp".into(),
+                        choices: vec![ChatChoice {
+                            index: 0,
+                            message: ChatMessage {
+                                role: "assistant".into(),
+                                content: Some(crate::types::MessageContent::Text("hello trace".into())),
+                                tool_calls: None,
+                                tool_call_id: None,
+                            },
+                            finish_reason: "stop".into(),
+                        }],
+                        usage: ChatUsage {
+                            prompt_tokens: 120,
+                            completion_tokens: 35,
+                            total_tokens: 155,
+                        },
+                    }));
+                }
+            }
+        });
+
+        let (tr_tx, _) = mpsc::channel(1);
+        let (pr_tx, _) = broadcast::channel(1);
+        let (dl_tx, _) = mpsc::channel(1);
+        let (dlp_tx, _) = broadcast::channel(1);
+        let state = AppState {
+            inference_tx: inf_tx,
+            training_tx: tr_tx,
+            progress_tx: pr_tx,
+            cancel_flag: Default::default(),
+            download_tx: dl_tx,
+            download_progress_tx: dlp_tx,
+            download_cancel_flags: Default::default(),
+            server_config: Arc::new(ServerConfig::default()),
+            sglang_router: None,
+            ascend_config: None,
+            ascend_tts_backend: None,
+            response_store: Arc::new(RwLock::new(ResponseStore::default())),
+            responses_upstream: None,
+            active_responses: Arc::new(AtomicUsize::new(0)),
+            oasp_runtime: Arc::new(crate::handlers::oasp::OaspRuntime::default()),
+            cluster: None,
+            model_catalog: Arc::new(ModelCatalog::new()),
+            kdn_router: Arc::new(KdnRouter::new()),
+            topology_registry: Arc::new(ClusterTopologyRegistry::default()),
+            ops: Arc::new(OpsEngine::new(OpsLoopConfig {
+                octos_bin: None,
+                ..OpsLoopConfig::default()
+            })),
+        };
+
+        // 1. Before any OASP session runs, `l4_agent.traces` is cleanly empty `[]`.
+        let empty_snap = crate::ops::collect_telemetry_snapshot(&state).await;
+        assert!(empty_snap.l4_agent.traces.is_empty());
+
+        // 2. Submit a real OASP group + task with explicit `session_id`!
+        let principal = PrincipalContext::local_default();
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let mut push_h = None;
+        let grp_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "group.create",
+            "params": {"policy": "all"}
+        });
+        handle_oasp_frame(&grp_req.to_string(), &state, &principal, &out_tx, &mut push_h).await;
+        let grp_resp: Value = serde_json::from_str(&out_rx.recv().await.unwrap()).unwrap();
+        let group_id = grp_resp["result"]["group_id"].as_str().unwrap().to_string();
+
+        let task_req = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "task.submit",
+            "params": {
+                "session_id": "sess-console-e2e",
+                "group_id": group_id,
+                "model": "Qwen4-35B-A3B-oQ4e-mtp",
+                "input": "hello",
+                "cache": {"write": true}
+            }
+        });
+        handle_oasp_frame(&task_req.to_string(), &state, &principal, &out_tx, &mut push_h).await;
+
+        // Wait for `task.completed` notification.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let mut saw_completed = false;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Some(raw)) =
+                tokio::time::timeout(Duration::from_millis(200), out_rx.recv()).await
+            {
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                if v.pointer("/params/type").and_then(Value::as_str) == Some("task.completed") {
+                    saw_completed = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_completed, "expected OASP task to complete");
+
+        // 3. Query `GET /v1/ops/telemetry` over HTTP and verify real `l4_agent.traces` serialization!
+        let api_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let api_acc = TcpListener::new(format!("127.0.0.1:{api_port}")).bind().await;
+        let api_task = tokio::spawn(async move {
+            Server::new(api_acc)
+                .serve(crate::router::build_router(state))
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let telem: Value = client
+            .get(format!("http://127.0.0.1:{api_port}/v1/ops/telemetry"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let traces = telem["l4_agent"]["traces"].as_array().unwrap();
+        assert_eq!(traces.len(), 1);
+        let tr = &traces[0];
+        assert_eq!(tr["session_id"], "sess-console-e2e");
+        assert_eq!(tr["group_id"], group_id);
+        assert_eq!(tr["model"], "Qwen4-35B-A3B-oQ4e-mtp");
+        assert_eq!(tr["status"], "completed");
+        assert!(tr["ctx_id"].as_str().is_some_and(|s| s.starts_with("ctx_")));
+        assert!(tr["ttft_ms"].as_u64().is_some());
+        assert_eq!(tr["prompt_tokens"], 120);
+        assert_eq!(tr["completion_tokens"], 35);
+        assert!(tr["created_at_ms"].as_u64().unwrap() > 0);
+
+        api_task.abort();
+        worker_task.abort();
+    }
 }

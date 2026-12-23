@@ -540,14 +540,26 @@ pub(super) async fn handle_task_submit(
     body["x_ominix_schedule"] = engine_sched;
 
     let shared_with = parse_acl_share_with(&params);
+    let session_id = params
+        .get("session_id")
+        .or_else(|| params.get("session"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| principal.id.clone());
+    let created_ms = super::types::now_ms();
     {
         let mut tasks = state.oasp_runtime.tasks.write().await;
         tasks.insert(
             task_id.clone(),
             TaskRecord {
                 task_id: task_id.clone(),
+                session_id,
                 owner_principal: principal.id.clone(),
                 shared_with,
+                input_ctx_id: ctx_id.clone(),
+                output_ctx_id: None,
                 group_id: group_id.clone(),
                 modality: modality.clone(),
                 model: model.clone(),
@@ -555,6 +567,13 @@ pub(super) async fn handle_task_submit(
                 state: "queued".to_string(),
                 class: class.clone(),
                 priority,
+                created_at_ms: created_ms,
+                updated_at_ms: created_ms,
+                ttft_ms: None,
+                total_ms: None,
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                cached_tokens: 0,
                 abort_handle: None,
                 next_seq: 0,
                 earliest_seq: 0,

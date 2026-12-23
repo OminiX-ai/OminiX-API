@@ -234,6 +234,7 @@ async fn main() -> eyre::Result<()> {
             );
             topology_registry.seed_from_cluster_config(&cfg).await;
             let sched = cluster::ClusterScheduler::new(cfg);
+            sched.attach_topology_registry(std::sync::Arc::clone(&topology_registry));
             let _bg = sched.spawn_background_loops();
             Some(sched)
         }
