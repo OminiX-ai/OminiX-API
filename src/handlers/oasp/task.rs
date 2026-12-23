@@ -822,21 +822,63 @@ pub(super) async fn handle_task_submit(
             }
         }
 
-        // Unified KdnRouter path (multi-upstream Ascend 910B / MLX / CUDA)
+        // Unified KdnRouter + `KdnPrefillOrchestrator` path (multi-upstream Ascend 910B / MLX / CUDA):
+        // Uses `lmkdn::PrefillTransferPlan::decide` + `/v1/oasp/kv/{export,import}` consistently
+        // across Chat, Responses, and OASP!
         if !st_exec.kdn_router.is_empty().await
             && st_exec.kdn_router.has_route_for_model(&model_exec).await
         {
+            let body_est_tokens = body.to_string().len() / 4;
+            let topo_links = st_exec.topology_registry.snapshot().await.links;
+            let live_link = crate::backend::select_best_kdn_link(&topo_links);
             let route_req = KdnRouteRequest {
                 model_id: model_exec.clone(),
-                prefix_key: extract_prefix_key_from_oasp(&params_exec, parent_ctx_exec.as_deref()),
+                prefix_key: extract_prefix_key_from_oasp(&params_exec, parent_ctx_exec.as_deref())
+                    .or_else(|| crate::backend::extract_prefix_key_from_responses(&body)),
                 preferred_replica_id: preferred_replica_exec,
                 strict_preferred: body.get("previous_response_id").is_some(),
-                estimated_prompt_tokens: None,
+                estimated_prompt_tokens: Some(body_est_tokens),
                 require_vision: modality_exec == "vlm",
-                link: None,
+                link: live_link.clone(),
             };
-            match st_exec.kdn_router.select_and_lease(&route_req).await {
-                Ok(lease) if lease.capabilities.supports_responses_api => {
+            match st_exec
+                .kdn_router
+                .orchestrate_prefill_and_lease(crate::backend::KdnOrchestrationRequest {
+                    route: route_req,
+                    total_prompt_tokens: body_est_tokens,
+                    cached_edge_tokens: 0,
+                    ctx_id: parent_ctx_exec.clone(),
+                    prompt_token_ids: None,
+                    explicit_chunk_ids: None,
+                    link: live_link,
+                    prefill_http_body: None,
+                })
+                .await
+            {
+                Ok(orch_out) if orch_out.decode_lease.capabilities.supports_responses_api => {
+                    let lease = orch_out.decode_lease;
+                    if !orch_out.used_fallback && orch_out.origin_replica_id.is_some() {
+                        st_exec
+                            .oasp_runtime
+                            .emit_task_event(
+                                &tid_exec,
+                                json!({
+                                    "type": "task.kv_restoring",
+                                    "origin_replica_id": orch_out.origin_replica_id,
+                                    "edge_replica_id": lease.replica_id,
+                                    "transfer_policy": orch_out.transfer_policy.map(|p| format!("{p:?}")),
+                                    "swa_recompute_tokens": orch_out.swa_hint.as_ref().map(|h| h.swa_tail_tokens).unwrap_or(0),
+                                    "hydrated_blocks": orch_out.hydrated_blocks,
+                                    "imported_ctx_id": orch_out.imported_ctx_id,
+                                }),
+                            )
+                            .await;
+                    }
+                    if let Some(ref imported_ctx) = orch_out.imported_ctx_id {
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.insert("x_ominix_kdn_ctx_id".into(), json!(imported_ctx));
+                        }
+                    }
                     if let Some(rec) = st_exec.oasp_runtime.tasks.write().await.get_mut(&tid_exec) {
                         rec.replica_id = Some(lease.replica_id.clone());
                     }

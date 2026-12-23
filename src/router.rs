@@ -121,7 +121,7 @@ impl Handler for CorsMiddleware {
             headers.insert(
                 salvo::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
                 HeaderValue::from_static(
-                    "X-OminiX-Replica-Id, X-OminiX-Node-Id, X-OminiX-Kdn-Policy, X-OminiX-Kdn-Swa-Tail, X-OminiX-Cluster-Epoch",
+                    "X-OminiX-Replica-Id, X-OminiX-Node-Id, X-OminiX-Kdn-Policy, X-OminiX-Kdn-Swa-Tail, X-OminiX-Kdn-Origin, X-OminiX-Kdn-Ctx-Id, X-OminiX-Cluster-Epoch",
                 ),
             );
             headers.insert(

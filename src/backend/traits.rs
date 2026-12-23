@@ -334,6 +334,30 @@ pub trait InferenceBackend: Send + Sync {
         let _ = ctx_id;
         Box::pin(async { false })
     }
+
+    /// Export canonical `LMKDN001` KV chunks from this backend (`POST /v1/oasp/kv/export`).
+    fn kv_export(&self, body: Value) -> BoxFuture<'_, Result<Value, BackendError>> {
+        let _ = body;
+        Box::pin(async {
+            Err(BackendError::new(
+                501,
+                "kdn_unsupported",
+                "backend does not support /v1/oasp/kv/export",
+            ))
+        })
+    }
+
+    /// Import / hydrate canonical `LMKDN001` KV chunks into this backend (`POST /v1/oasp/kv/import`).
+    fn kv_import(&self, body: Value) -> BoxFuture<'_, Result<Value, BackendError>> {
+        let _ = body;
+        Box::pin(async {
+            Err(BackendError::new(
+                501,
+                "kdn_unsupported",
+                "backend does not support /v1/oasp/kv/import",
+            ))
+        })
+    }
 }
 
 // ============================================================================
@@ -397,6 +421,7 @@ impl HttpOpenAiBackend {
             let prev_ctx = guard.context_window;
             let prev_out = guard.max_output_tokens;
             let prev_vision = guard.vision;
+            let prev_kdn_profile = guard.kdn_profile_id.clone();
             let prev_kdn_tcp = guard.kdn_tcp_addr.clone();
             let prev_role = guard.role;
             *guard = new_caps;
@@ -405,6 +430,9 @@ impl HttpOpenAiBackend {
             }
             if guard.max_output_tokens.is_none() {
                 guard.max_output_tokens = prev_out;
+            }
+            if guard.kdn_profile_id.is_none() {
+                guard.kdn_profile_id = prev_kdn_profile;
             }
             if guard.kdn_tcp_addr.is_none() {
                 guard.kdn_tcp_addr = prev_kdn_tcp;
@@ -738,6 +766,74 @@ impl InferenceBackend for HttpOpenAiBackend {
                 req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
             }
             req.send().await.is_ok_and(|r| r.status().is_success())
+        })
+    }
+
+    fn kv_export(&self, body: Value) -> BoxFuture<'_, Result<Value, BackendError>> {
+        Box::pin(async move {
+            let url = format!("{}/v1/oasp/kv/export", self.api_root);
+            let mut req = self
+                .client
+                .post(&url)
+                .header(CONTENT_TYPE, "application/json")
+                .timeout(Duration::from_secs(30))
+                .json(&body);
+            if let Some(ref tok) = self.token {
+                req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            let resp = req.send().await.map_err(|e| {
+                BackendError::new(502, "kdn_export_error", format!("POST {url} failed: {e}"))
+            })?;
+            let status = resp.status().as_u16();
+            if !resp.status().is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(BackendError::new(
+                    status,
+                    "kdn_export_error",
+                    format!("POST {url} returned HTTP {status}: {text}"),
+                ));
+            }
+            resp.json::<Value>().await.map_err(|e| {
+                BackendError::new(
+                    502,
+                    "kdn_export_error",
+                    format!("invalid JSON from {url}: {e}"),
+                )
+            })
+        })
+    }
+
+    fn kv_import(&self, body: Value) -> BoxFuture<'_, Result<Value, BackendError>> {
+        Box::pin(async move {
+            let url = format!("{}/v1/oasp/kv/import", self.api_root);
+            let mut req = self
+                .client
+                .post(&url)
+                .header(CONTENT_TYPE, "application/json")
+                .timeout(Duration::from_secs(30))
+                .json(&body);
+            if let Some(ref tok) = self.token {
+                req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            let resp = req.send().await.map_err(|e| {
+                BackendError::new(502, "kdn_import_error", format!("POST {url} failed: {e}"))
+            })?;
+            let status = resp.status().as_u16();
+            if !resp.status().is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(BackendError::new(
+                    status,
+                    "kdn_import_error",
+                    format!("POST {url} returned HTTP {status}: {text}"),
+                ));
+            }
+            resp.json::<Value>().await.map_err(|e| {
+                BackendError::new(
+                    502,
+                    "kdn_import_error",
+                    format!("invalid JSON from {url}: {e}"),
+                )
+            })
         })
     }
 }

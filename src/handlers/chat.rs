@@ -214,14 +214,12 @@ pub async fn chat_completions(
                 || raw_bytes.windows(11).any(|w| w == b"input_image")
                 || raw_bytes.windows(7).any(|w| w == b"file_id");
             let estimated_tokens = raw_bytes.len() / 4;
-            let live_link = state
-                .topology_registry
-                .snapshot()
-                .await
-                .links
-                .into_iter()
-                .next()
-                .map(|l| crate::backend::KdnLinkTelemetry::from_inter_node_link(&l));
+            let topo_links = state.topology_registry.snapshot().await.links;
+            let live_link = crate::backend::select_best_kdn_link(&topo_links);
+            let ctx_id = parsed_val
+                .as_ref()
+                .and_then(|v| v.pointer("/x_ominix_cache/ctx_id").and_then(|c| c.as_str()))
+                .map(str::to_string);
             let route_req = crate::backend::KdnRouteRequest {
                 model_id: model_name.clone(),
                 prefix_key,
@@ -247,6 +245,7 @@ pub async fn chat_completions(
                     route: route_req,
                     total_prompt_tokens: estimated_tokens,
                     cached_edge_tokens: 0,
+                    ctx_id,
                     prompt_token_ids: None,
                     explicit_chunk_ids: None,
                     link: live_link,
@@ -270,6 +269,18 @@ pub async fn chat_completions(
             if let Some(ref hint) = orch_out.swa_hint {
                 if let Ok(hv) = hint.swa_tail_tokens.to_string().parse() {
                     res.headers_mut().insert("x-ominix-kdn-swa-tail", hv);
+                }
+            }
+            if let Some(ref origin_id) = orch_out.origin_replica_id {
+                if !orch_out.used_fallback {
+                    if let Ok(hv) = origin_id.parse() {
+                        res.headers_mut().insert("x-ominix-kdn-origin", hv);
+                    }
+                }
+            }
+            if let Some(ref imported_ctx) = orch_out.imported_ctx_id {
+                if let Ok(hv) = imported_ctx.parse() {
+                    res.headers_mut().insert("x-ominix-kdn-ctx-id", hv);
                 }
             }
             let lease = orch_out.decode_lease;

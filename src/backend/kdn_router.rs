@@ -1643,6 +1643,7 @@ mod tests {
                 },
                 total_prompt_tokens: 65_536,
                 cached_edge_tokens: 0,
+                ctx_id: None,
                 prompt_token_ids: Some(prompt_tokens.clone()),
                 explicit_chunk_ids: None,
                 link: Some(KdnLinkTelemetry {
@@ -1680,6 +1681,7 @@ mod tests {
                 },
                 total_prompt_tokens: 65_536,
                 cached_edge_tokens: 0,
+                ctx_id: None,
                 prompt_token_ids: Some(prompt_tokens),
                 explicit_chunk_ids: None,
                 link: None,
@@ -1754,6 +1756,7 @@ mod tests {
                 },
                 total_prompt_tokens: 65_536,
                 cached_edge_tokens: 0,
+                ctx_id: None,
                 prompt_token_ids: None,
                 explicit_chunk_ids: Some(vec![missing_cid]),
                 link: None,
@@ -1841,5 +1844,451 @@ mod tests {
             extract_prefix_key_from_chat(&turn1),
             extract_prefix_key_from_chat(&turn2)
         );
+    }
+
+    #[tokio::test]
+    async fn milestone3_responses_and_oasp_http_kdn_export_import_and_safe_fallback() {
+        use crate::backend::select_best_kdn_link;
+        use crate::cluster::node_agent::{HardwareFingerprint, MemoryTelemetry, NodeJoinPayload};
+        use crate::cluster::ClusterTopologyRegistry;
+        use crate::handlers::oasp::{handle_oasp_frame, OaspRuntime, PrincipalContext};
+        use tokio::sync::mpsc;
+
+        #[derive(Clone)]
+        struct KdnMockEngine {
+            role: &'static str,
+            profile: &'static str,
+            model: &'static str,
+            export_enabled: Arc<AtomicBool>,
+            import_enabled: Arc<AtomicBool>,
+            export_hits: Arc<AtomicUsize>,
+            import_hits: Arc<AtomicUsize>,
+            last_responses_ctx: Arc<tokio::sync::Mutex<Option<String>>>,
+        }
+
+        #[handler]
+        async fn mk_health(depot: &mut Depot, res: &mut Response) {
+            let st = depot.obtain::<KdnMockEngine>().unwrap();
+            res.render(Json(json!({
+                "status": "ok",
+                "engine": if st.role == "origin_prefill" { "ominix-ascend-rust" } else { "deepseek-v41-mlx" },
+                "arch": if st.role == "origin_prefill" { "ascend" } else { "mlx" },
+                "oasp_native": true,
+                "role": st.role,
+                "kdn_profile_id": st.profile,
+                "model": st.model,
+                "max_model_len": 131072,
+                "supports_responses_api": true,
+                "supports_kv_directory": true
+            })));
+        }
+
+        #[handler]
+        async fn mk_models(depot: &mut Depot, res: &mut Response) {
+            let st = depot.obtain::<KdnMockEngine>().unwrap();
+            res.render(Json(json!({
+                "object": "list",
+                "data": [{
+                    "id": st.model,
+                    "object": "model",
+                    "owned_by": "ominix",
+                    "max_model_len": 131072,
+                    "kdn_profile_id": st.profile
+                }]
+            })));
+        }
+
+        #[handler]
+        async fn mk_kv_dir(res: &mut Response) {
+            res.render(Json(json!({"epoch": 1, "count": 0, "entries": []})));
+        }
+
+        #[handler]
+        async fn mk_kv_export(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+            let st = depot.obtain::<KdnMockEngine>().unwrap();
+            if !st.export_enabled.load(Ordering::Acquire) {
+                res.status_code(StatusCode::NOT_FOUND);
+                res.render(Json(json!({"ok": false, "error": "kv/export disabled"})));
+                return;
+            }
+            let body: Value = req.parse_json().await.unwrap_or_else(|_| json!({}));
+            st.export_hits.fetch_add(1, Ordering::AcqRel);
+            assert_eq!(
+                body.get("policy").and_then(Value::as_str),
+                Some("elide_swa_tail_lossless")
+            );
+            res.render(Json(json!({
+                "ok": true,
+                "exported_chunks": 2,
+                "raw_bf16_bytes": 1_048_576u64,
+                "wire_frame_bytes": 180_000u64,
+                "bitplane_saved_bytes": 24_000u64,
+                "chunks": [
+                    {"chunk_id": "a".repeat(64), "frame_base64": "TE1LRE4wMDE="},
+                    {"chunk_id": "b".repeat(64), "frame_base64": "TE1LRE4wMDE="}
+                ],
+                "swa_recompute_hint": {
+                    "swa_tail_tokens": 128,
+                    "total_prompt_tokens": 10000
+                }
+            })));
+        }
+
+        #[handler]
+        async fn mk_kv_import(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+            let st = depot.obtain::<KdnMockEngine>().unwrap();
+            if !st.import_enabled.load(Ordering::Acquire) {
+                res.status_code(StatusCode::NOT_FOUND);
+                res.render(Json(json!({"ok": false, "error": "kv/import disabled"})));
+                return;
+            }
+            let body: Value = req.parse_json().await.unwrap_or_else(|_| json!({}));
+            st.import_hits.fetch_add(1, Ordering::AcqRel);
+            assert_eq!(body["chunks"].as_array().map(|a| a.len()), Some(2));
+            res.render(Json(json!({
+                "ok": true,
+                "ctx_id": "kdn_ctx_hydrated_1",
+                "hydrated_blocks": 2,
+                "hydrated_chunks": 2,
+                "deduplicated_chunks": 0,
+                "swa_recompute_tokens": 128,
+                "wire_bytes_imported": 180_000u64
+            })));
+        }
+
+        #[handler]
+        async fn mk_responses(req: &mut Request, depot: &mut Depot, res: &mut Response) {
+            let st = depot.obtain::<KdnMockEngine>().unwrap();
+            let body: Value = req.parse_json().await.unwrap_or_else(|_| json!({}));
+            let ctx = body
+                .get("x_ominix_kdn_ctx_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            *st.last_responses_ctx.lock().await = ctx;
+
+            let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            if is_stream {
+                res.headers_mut().insert(
+                    salvo::http::header::CONTENT_TYPE,
+                    "text/event-stream; charset=utf-8".parse().unwrap(),
+                );
+                let delta_ev = json!({
+                    "type": "response.output_text.delta",
+                    "delta": "edge-decoded-ok"
+                });
+                let done_ev = json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp_kdn_stream_1",
+                        "status": "completed",
+                        "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "edge-decoded-ok"}]}],
+                        "usage": {"input_tokens": 10000, "output_tokens": 4, "total_tokens": 10004}
+                    }
+                });
+                let sse = format!("data: {delta_ev}\n\ndata: {done_ev}\n\ndata: [DONE]\n\n");
+                res.write_body(sse).ok();
+            } else {
+                res.render(Json(json!({
+                    "id": "resp_kdn_json_1",
+                    "object": "response",
+                    "status": "completed",
+                    "model": st.model,
+                    "output": [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "edge-decoded-json"}]}],
+                    "usage": {"input_tokens": 10000, "output_tokens": 4, "total_tokens": 10004}
+                })));
+            }
+        }
+
+        async fn spawn_kdn_mock(st: KdnMockEngine) -> (String, tokio::task::JoinHandle<()>) {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let router = Router::new()
+                .hoop(affix_state::inject(st))
+                .push(Router::with_path("health").get(mk_health))
+                .push(Router::with_path("v1/models").get(mk_models))
+                .push(Router::with_path("v1/oasp/kv/directory").get(mk_kv_dir))
+                .push(Router::with_path("v1/oasp/kv/export").post(mk_kv_export))
+                .push(Router::with_path("v1/oasp/kv/import").post(mk_kv_import))
+                .push(Router::with_path("v1/responses").post(mk_responses));
+            let acc = TcpListener::new(format!("127.0.0.1:{port}")).bind().await;
+            let h = tokio::spawn(async move {
+                Server::new(acc).serve(router).await;
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            (format!("http://127.0.0.1:{port}"), h)
+        }
+
+        let model_id = "DeepSeek-V4.1-Flash-1017-oQ4e-ngram-mtp";
+        let export_enabled = Arc::new(AtomicBool::new(true));
+        let import_enabled = Arc::new(AtomicBool::new(true));
+        let export_hits = Arc::new(AtomicUsize::new(0));
+        let import_hits = Arc::new(AtomicUsize::new(0));
+        let edge_last_ctx = Arc::new(tokio::sync::Mutex::new(None));
+
+        let (origin_url, h_orig) = spawn_kdn_mock(KdnMockEngine {
+            role: "origin_prefill",
+            profile: "dsv41-mla-c2-v1",
+            model: model_id,
+            export_enabled: Arc::clone(&export_enabled),
+            import_enabled: Arc::new(AtomicBool::new(true)),
+            export_hits: Arc::clone(&export_hits),
+            import_hits: Arc::new(AtomicUsize::new(0)),
+            last_responses_ctx: Arc::new(tokio::sync::Mutex::new(None)),
+        })
+        .await;
+        let (edge_url, h_edge) = spawn_kdn_mock(KdnMockEngine {
+            role: "edge_decode",
+            profile: "dsv41-mla-c2-v1",
+            model: model_id,
+            export_enabled: Arc::new(AtomicBool::new(true)),
+            import_enabled: Arc::clone(&import_enabled),
+            export_hits: Arc::new(AtomicUsize::new(0)),
+            import_hits: Arc::clone(&import_hits),
+            last_responses_ctx: Arc::clone(&edge_last_ctx),
+        })
+        .await;
+
+        // 1. Populate TopologyRegistry with RoCE 910B Pod + MLX nodes so auto-derived KDN 10GbE link exists.
+        let topo = Arc::new(ClusterTopologyRegistry::new(60_000));
+        for (nid, arch, roles, fabric, bw) in [
+            ("bms-910b-01", "ascend", vec!["origin_prefill"], Some("roce-dc1"), 200.0),
+            ("bms-910b-02", "ascend", vec!["origin_prefill"], Some("roce-dc1"), 200.0),
+            ("ms001", "mlx", vec!["edge_decode"], None, 80.0),
+            ("ms002", "mlx", vec!["edge_decode"], None, 80.0),
+        ] {
+            topo.join_node(NodeJoinPayload {
+                node_id: nid.into(),
+                agent_url: format!("http://127.0.0.1:19999/{nid}"),
+                worker_host: Some("127.0.0.1".into()),
+                token: None,
+                roles: roles.into_iter().map(str::to_string).collect(),
+                dedicated_elastic: false,
+                preference_penalty_gb: 0.0,
+                port_range_start: 8010,
+                port_range_end: 8050,
+                soft_wired_gb: None,
+                hard_wired_gb: None,
+                hardware: HardwareFingerprint {
+                    arch: arch.into(),
+                    chip: arch.into(),
+                    device_count: if arch == "ascend" { 8 } else { 1 },
+                    total_mem_gb: 512.0,
+                    hbm_per_device_gb: 64.0,
+                    nvme_free_gb: 1000.0,
+                    roce_fabric_id: fabric.map(str::to_string),
+                    link_bandwidth_gbps: Some(bw),
+                    supported_engines: vec![],
+                },
+                memory: MemoryTelemetry::default(),
+                disk_models: vec![],
+                workers: vec![],
+            })
+            .await
+            .unwrap();
+        }
+        let topo_snap = topo.snapshot().await;
+        let selected_kdn_link = select_best_kdn_link(&topo_snap.links).expect("kdn link selected");
+        assert!((selected_kdn_link.link_bandwidth_mbps - 10_000.0).abs() < 1e-6);
+
+        // 2. Register OriginPrefill + EdgeDecode backends (no TCP KDN addr -> exercises HTTP kv/export -> kv/import)
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let kdn = Arc::new(KdnRouter::new());
+        kdn.register_backend(Arc::new(HttpOpenAiBackend::new(
+            "origin-910b-1",
+            "bms-910b-01",
+            origin_url,
+            None,
+            vec![model_id.into()],
+            false,
+            BackendCapabilities::default(),
+            client.clone(),
+        )))
+        .await;
+        kdn.register_backend(Arc::new(HttpOpenAiBackend::new(
+            "edge-mlx-1",
+            "ms001",
+            edge_url,
+            None,
+            vec![model_id.into()],
+            false,
+            BackendCapabilities::default(),
+            client.clone(),
+        )))
+        .await;
+        kdn.refresh_all_health_and_kv(None).await;
+
+        let (inf_tx, _) = mpsc::channel(4);
+        let (tr_tx, _) = mpsc::channel(1);
+        let (pr_tx, _) = tokio::sync::broadcast::channel(1);
+        let (dl_tx, _) = mpsc::channel(1);
+        let (dlp_tx, _) = tokio::sync::broadcast::channel(1);
+        let state = crate::state::AppState {
+            inference_tx: inf_tx,
+            training_tx: tr_tx,
+            progress_tx: pr_tx,
+            cancel_flag: Default::default(),
+            download_tx: dl_tx,
+            download_progress_tx: dlp_tx,
+            download_cancel_flags: Default::default(),
+            server_config: Arc::new(crate::server_config::ServerConfig::default()),
+            sglang_router: None,
+            ascend_config: None,
+            ascend_tts_backend: None,
+            response_store: Arc::new(RwLock::new(crate::types::ResponseStore::default())),
+            responses_upstream: None,
+            active_responses: Arc::new(AtomicUsize::new(0)),
+            oasp_runtime: Arc::new(OaspRuntime::default()),
+            cluster: None,
+            model_catalog: Arc::new(ModelCatalog::new()),
+            kdn_router: Arc::clone(&kdn),
+            topology_registry: topo,
+            ops: Arc::new(crate::ops::OpsEngine::default()),
+        };
+
+        // 3. Test live HTTP `POST /v1/responses` over full Salvo router
+        let gw_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let gw_router = crate::router::build_router(state.clone());
+        let gw_acc = TcpListener::new(format!("127.0.0.1:{gw_port}")).bind().await;
+        let h_gw = tokio::spawn(async move {
+            Server::new(gw_acc).serve(gw_router).await;
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let long_prompt = "deepseek-v41-long-repo-context ".repeat(1_400); // ~43KB -> >10K est tokens
+        let r1 = client
+            .post(format!("http://127.0.0.1:{gw_port}/v1/responses"))
+            .json(&json!({
+                "model": model_id,
+                "input": long_prompt,
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r1.status().as_u16(), 200);
+        assert_eq!(
+            r1.headers().get("x-ominix-replica-id").and_then(|v| v.to_str().ok()),
+            Some("edge-mlx-1")
+        );
+        assert_eq!(
+            r1.headers().get("x-ominix-kdn-origin").and_then(|v| v.to_str().ok()),
+            Some("origin-910b-1")
+        );
+        assert_eq!(
+            r1.headers().get("x-ominix-kdn-policy").and_then(|v| v.to_str().ok()),
+            Some("ElideSwaTailLossless")
+        );
+        assert_eq!(
+            r1.headers().get("x-ominix-kdn-swa-tail").and_then(|v| v.to_str().ok()),
+            Some("128")
+        );
+        assert_eq!(
+            r1.headers().get("x-ominix-kdn-ctx-id").and_then(|v| v.to_str().ok()),
+            Some("kdn_ctx_hydrated_1")
+        );
+        let r1_body: Value = r1.json().await.unwrap();
+        assert_eq!(r1_body["status"], "completed");
+        assert_eq!(export_hits.load(Ordering::Acquire), 1);
+        assert_eq!(import_hits.load(Ordering::Acquire), 1);
+        assert_eq!(
+            edge_last_ctx.lock().await.as_deref(),
+            Some("kdn_ctx_hydrated_1")
+        );
+
+        // 4. Test OASP `task.submit` -> emits `task.kv_restoring` + hydrates Edge + `task.completed`!
+        *edge_last_ctx.lock().await = None;
+        let principal = PrincipalContext::for_principal("tenant:kdn-test", false, 255);
+        let (oasp_tx, mut oasp_rx) = mpsc::unbounded_channel::<String>();
+        let mut push_h = None;
+        let submit_frame = json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "task.submit",
+            "params": {
+                "model": model_id,
+                "modality": "llm",
+                "delta": long_prompt
+            }
+        });
+        handle_oasp_frame(&submit_frame.to_string(), &state, &principal, &oasp_tx, &mut push_h).await;
+
+        let mut saw_kv_restoring = false;
+        let mut saw_completed = false;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline && !saw_completed {
+            if let Ok(Some(raw)) = tokio::time::timeout(Duration::from_millis(300), oasp_rx.recv()).await {
+                let v: Value = serde_json::from_str(&raw).unwrap();
+                if v.get("method").and_then(Value::as_str) == Some("task/event") {
+                    let ev = &v["params"];
+                    match ev["type"].as_str() {
+                        Some("task.kv_restoring") => {
+                            assert_eq!(ev["origin_replica_id"], "origin-910b-1");
+                            assert_eq!(ev["edge_replica_id"], "edge-mlx-1");
+                            assert_eq!(ev["transfer_policy"], "ElideSwaTailLossless");
+                            assert_eq!(ev["swa_recompute_tokens"], 128);
+                            assert_eq!(ev["hydrated_blocks"], 2);
+                            assert_eq!(ev["imported_ctx_id"], "kdn_ctx_hydrated_1");
+                            saw_kv_restoring = true;
+                        }
+                        Some("task.completed") => {
+                            assert_eq!(ev["status"], "completed");
+                            saw_completed = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert!(saw_kv_restoring, "expected OASP task.kv_restoring event");
+        assert!(saw_completed, "expected OASP task.completed event");
+        assert_eq!(export_hits.load(Ordering::Acquire), 2);
+        assert_eq!(import_hits.load(Ordering::Acquire), 2);
+        assert_eq!(
+            edge_last_ctx.lock().await.as_deref(),
+            Some("kdn_ctx_hydrated_1")
+        );
+
+        let dp = kdn.data_plane_metrics();
+        assert_eq!(dp.prefill_offloads_succeeded_total, 2);
+        assert_eq!(dp.kdn_chunks_transferred_total, 4);
+        assert_eq!(dp.kdn_wire_bytes_transferred_total, 360_000);
+        assert!(dp.kdn_compression_bytes_saved_total > 0);
+
+        // 5. Safe colocated fallback when Origin `/v1/oasp/kv/export` returns 404 (unavailable)
+        export_enabled.store(false, Ordering::Release);
+        let r_fb = client
+            .post(format!("http://127.0.0.1:{gw_port}/v1/responses"))
+            .json(&json!({
+                "model": model_id,
+                "input": long_prompt,
+                "stream": false
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_fb.status().as_u16(), 200);
+        assert_eq!(
+            r_fb.headers().get("x-ominix-replica-id").and_then(|v| v.to_str().ok()),
+            Some("edge-mlx-1")
+        );
+        assert!(
+            r_fb.headers().get("x-ominix-kdn-origin").is_none(),
+            "fallback must not claim KDN origin offload succeeded"
+        );
+        assert_eq!(kdn.data_plane_metrics().prefill_fallbacks_colocated_total, 1);
+
+        if let Some(h) = push_h {
+            h.abort();
+        }
+        h_gw.abort();
+        h_orig.abort();
+        h_edge.abort();
     }
 }

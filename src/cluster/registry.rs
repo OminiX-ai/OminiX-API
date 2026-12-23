@@ -118,7 +118,7 @@ pub struct ClusterPod {
     pub state: String,
 }
 
-/// Measured inter-node interconnect telemetry (HCCS / TB5 / RoCE / WAN).
+/// Measured or auto-derived inter-node interconnect telemetry (HCCS / TB5 / RoCE / KDN / WAN).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InterNodeLink {
     pub from_node: String,
@@ -128,6 +128,12 @@ pub struct InterNodeLink {
     #[serde(default)]
     pub packet_loss_pct: f64,
     pub measured_at_ms: u64,
+    /// Link transport class (`"roce" | "tb5_rdma" | "lan" | "kdn" | "wan"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    /// Optional human-readable fabric label for Topology UIs (e.g., `"200 GbE RoCE"`, `"80 Gbps TB5 RDMA"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// Versioned topology graph snapshot broadcast to Dashboard & OpsLoop.
@@ -554,7 +560,136 @@ impl ClusterTopologyRegistry {
             })
             .collect();
 
-        let mut links: Vec<InterNodeLink> = inner.links.values().cloned().collect();
+        let now = now_ms();
+        let mut links_map: HashMap<(String, String), InterNodeLink> = inner.links.clone();
+        let has_explicit_pair = |map: &HashMap<(String, String), InterNodeLink>, a: &str, b: &str| {
+            map.contains_key(&(a.to_string(), b.to_string()))
+                || map.contains_key(&(b.to_string(), a.to_string()))
+        };
+
+        // 1. Auto-derive intra-Pod RoCE links between ready nodes sharing a `roce_fabric_id`.
+        for pod in &pods {
+            let ready_members: Vec<&RegisteredNode> = pod
+                .member_nodes
+                .iter()
+                .filter_map(|nid| nodes.iter().find(|n| &n.node_id == nid))
+                .filter(|n| n.state == NodeLifecycleState::Ready)
+                .collect();
+            for pair in ready_members.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                if !has_explicit_pair(&links_map, &a.node_id, &b.node_id) {
+                    let bw = a
+                        .hardware
+                        .link_bandwidth_gbps
+                        .or(b.hardware.link_bandwidth_gbps)
+                        .unwrap_or(200.0);
+                    links_map.insert(
+                        (a.node_id.clone(), b.node_id.clone()),
+                        InterNodeLink {
+                            from_node: a.node_id.clone(),
+                            to_node: b.node_id.clone(),
+                            rtt_ms: 0.05,
+                            bandwidth_gbps: bw,
+                            packet_loss_pct: 0.0,
+                            measured_at_ms: now,
+                            transport: Some("roce".to_string()),
+                            label: Some(format!("{bw:.0} GbE RoCE")),
+                        },
+                    );
+                }
+            }
+        }
+
+        // 2. Auto-derive intra-LAN / TB5 cluster links between ready Mac Studio (`mlx`) nodes.
+        let ready_mlx: Vec<&RegisteredNode> = nodes
+            .iter()
+            .filter(|n| {
+                n.state == NodeLifecycleState::Ready
+                    && n.hardware.arch.eq_ignore_ascii_case("mlx")
+            })
+            .collect();
+        if ready_mlx.len() >= 2 {
+            // Prefer `ms001` as the hub/gateway node if present, else the first sorted ready MLX node.
+            let hub = ready_mlx
+                .iter()
+                .copied()
+                .find(|n| n.node_id == "ms001")
+                .unwrap_or(ready_mlx[0]);
+            for peer in &ready_mlx {
+                if peer.node_id == hub.node_id {
+                    continue;
+                }
+                if !has_explicit_pair(&links_map, &hub.node_id, &peer.node_id) {
+                    let bw = peer
+                        .hardware
+                        .link_bandwidth_gbps
+                        .or(hub.hardware.link_bandwidth_gbps)
+                        .unwrap_or(80.0);
+                    let is_tb5 = bw >= 40.0;
+                    links_map.insert(
+                        (hub.node_id.clone(), peer.node_id.clone()),
+                        InterNodeLink {
+                            from_node: hub.node_id.clone(),
+                            to_node: peer.node_id.clone(),
+                            rtt_ms: if is_tb5 { 0.15 } else { 0.5 },
+                            bandwidth_gbps: bw,
+                            packet_loss_pct: 0.0,
+                            measured_at_ms: now,
+                            transport: Some(if is_tb5 { "tb5_rdma" } else { "lan" }.to_string()),
+                            label: Some(if is_tb5 {
+                                format!("{bw:.0} Gbps TB5 RDMA")
+                            } else {
+                                format!("{bw:.0} GbE LAN")
+                            }),
+                        },
+                    );
+                }
+            }
+        }
+
+        // 3. Auto-derive cross-architecture KDN Origin->Edge link between Ascend origin_prefill
+        //    pod master (e.g. `bms-910b-01`) and MLX gateway (`ms001` or first ready MLX node).
+        let ready_ascend_origin = nodes
+            .iter()
+            .find(|n| {
+                n.state == NodeLifecycleState::Ready
+                    && n.hardware.arch.eq_ignore_ascii_case("ascend")
+                    && n.roles.iter().any(|r| {
+                        r.eq_ignore_ascii_case("origin_prefill")
+                            || r.eq_ignore_ascii_case("prefill")
+                            || r.eq_ignore_ascii_case("origin")
+                    })
+            })
+            .or_else(|| {
+                nodes.iter().find(|n| {
+                    n.state == NodeLifecycleState::Ready
+                        && n.hardware.arch.eq_ignore_ascii_case("ascend")
+                })
+            });
+        let ready_mlx_gateway = ready_mlx
+            .iter()
+            .copied()
+            .find(|n| n.node_id == "ms001")
+            .or_else(|| ready_mlx.first().copied());
+        if let (Some(origin), Some(edge_gw)) = (ready_ascend_origin, ready_mlx_gateway) {
+            if !has_explicit_pair(&links_map, &origin.node_id, &edge_gw.node_id) {
+                links_map.insert(
+                    (origin.node_id.clone(), edge_gw.node_id.clone()),
+                    InterNodeLink {
+                        from_node: origin.node_id.clone(),
+                        to_node: edge_gw.node_id.clone(),
+                        rtt_ms: 1.0,
+                        bandwidth_gbps: 10.0,
+                        packet_loss_pct: 0.0,
+                        measured_at_ms: now,
+                        transport: Some("kdn".to_string()),
+                        label: Some("10 GbE KDN Origin→Edge".to_string()),
+                    },
+                );
+            }
+        }
+
+        let mut links: Vec<InterNodeLink> = links_map.into_values().collect();
         links.sort_by(|a, b| {
             a.from_node
                 .cmp(&b.from_node)
@@ -564,7 +699,7 @@ impl ClusterTopologyRegistry {
         TopologySnapshot {
             api_version: "v1".to_string(),
             cluster_epoch: self.current_epoch(),
-            ts_ms: now_ms(),
+            ts_ms: now,
             nodes,
             pods,
             links,
@@ -701,5 +836,144 @@ mod tests {
         assert_eq!(scanned[0].model_id, "Mistral-5-Flash");
         assert_eq!(scanned[0].context_window, Some(262_144));
         assert!(scanned[0].has_vision);
+    }
+
+    #[tokio::test]
+    async fn auto_derives_roce_tb5_and_kdn_links_without_overwriting_measured_overrides() {
+        let reg = ClusterTopologyRegistry::new(15_000);
+
+        // 1. Join 2 ready Ascend 910B nodes sharing `roce-dc1` (origin_prefill)
+        for (nid, host) in [
+            ("bms-910b-01", "192.168.23.132"),
+            ("bms-910b-02", "192.168.23.184"),
+        ] {
+            reg.join_node(NodeJoinPayload {
+                node_id: nid.into(),
+                agent_url: format!("http://{host}:8090"),
+                worker_host: Some(host.into()),
+                token: None,
+                roles: vec!["origin_prefill".into()],
+                dedicated_elastic: false,
+                preference_penalty_gb: 0.0,
+                port_range_start: 8014,
+                port_range_end: 8080,
+                soft_wired_gb: None,
+                hard_wired_gb: None,
+                hardware: HardwareFingerprint {
+                    arch: "ascend".into(),
+                    chip: "Ascend 910B1".into(),
+                    device_count: 8,
+                    total_mem_gb: 512.0,
+                    hbm_per_device_gb: 64.0,
+                    nvme_free_gb: 2000.0,
+                    roce_fabric_id: Some("roce-dc1".into()),
+                    link_bandwidth_gbps: Some(200.0),
+                    supported_engines: vec!["dsv41-ascend-serve".into()],
+                },
+                memory: MemoryTelemetry::default(),
+                disk_models: vec![],
+                workers: vec![],
+            })
+            .await
+            .unwrap();
+        }
+
+        // 2. Join 3 ready Apple Silicon MLX nodes (ms001 hub + ms002, ms003 peers)
+        for (nid, host) in [
+            ("ms001", "192.168.23.11"),
+            ("ms002", "192.168.23.12"),
+            ("ms003", "192.168.23.13"),
+        ] {
+            reg.join_node(NodeJoinPayload {
+                node_id: nid.into(),
+                agent_url: format!("http://{host}:18091"),
+                worker_host: Some(host.into()),
+                token: None,
+                roles: vec!["edge_decode".into()],
+                dedicated_elastic: false,
+                preference_penalty_gb: 0.0,
+                port_range_start: 8010,
+                port_range_end: 8050,
+                soft_wired_gb: Some(185.0),
+                hard_wired_gb: Some(200.0),
+                hardware: HardwareFingerprint {
+                    arch: "mlx".into(),
+                    chip: "Apple M3 Ultra".into(),
+                    device_count: 1,
+                    total_mem_gb: 256.0,
+                    hbm_per_device_gb: 256.0,
+                    nvme_free_gb: 1200.0,
+                    roce_fabric_id: None,
+                    link_bandwidth_gbps: Some(80.0),
+                    supported_engines: vec!["dsv41-serve".into()],
+                },
+                memory: MemoryTelemetry::default(),
+                disk_models: vec![],
+                workers: vec![],
+            })
+            .await
+            .unwrap();
+        }
+
+        let snap = reg.snapshot().await;
+        // Expect 1 RoCE link + 2 TB5 links + 1 KDN Origin->Edge link = 4 total links
+        assert_eq!(snap.links.len(), 4, "links={:?}", snap.links);
+
+        let roce = snap
+            .links
+            .iter()
+            .find(|l| l.from_node == "bms-910b-01" && l.to_node == "bms-910b-02")
+            .expect("auto-derived RoCE link");
+        assert_eq!(roce.transport.as_deref(), Some("roce"));
+        assert!((roce.bandwidth_gbps - 200.0).abs() < 1e-6);
+        assert!((roce.rtt_ms - 0.05).abs() < 1e-6);
+
+        let tb5_2 = snap
+            .links
+            .iter()
+            .find(|l| l.from_node == "ms001" && l.to_node == "ms002")
+            .expect("auto-derived ms001->ms002 TB5 link");
+        assert_eq!(tb5_2.transport.as_deref(), Some("tb5_rdma"));
+        assert!((tb5_2.bandwidth_gbps - 80.0).abs() < 1e-6);
+
+        let tb5_3 = snap
+            .links
+            .iter()
+            .find(|l| l.from_node == "ms001" && l.to_node == "ms003")
+            .expect("auto-derived ms001->ms003 TB5 link");
+        assert_eq!(tb5_3.transport.as_deref(), Some("tb5_rdma"));
+
+        let kdn = snap
+            .links
+            .iter()
+            .find(|l| l.from_node == "bms-910b-01" && l.to_node == "ms001")
+            .expect("auto-derived KDN Origin->Edge link");
+        assert_eq!(kdn.transport.as_deref(), Some("kdn"));
+        assert!((kdn.bandwidth_gbps - 10.0).abs() < 1e-6);
+        assert!((kdn.rtt_ms - 1.0).abs() < 1e-6);
+
+        // 3. Explicit measured override via `record_link` MUST NOT be overwritten or duplicated
+        reg.record_link(InterNodeLink {
+            from_node: "bms-910b-01".into(),
+            to_node: "ms001".into(),
+            rtt_ms: 1.35,
+            bandwidth_gbps: 9.4,
+            packet_loss_pct: 0.01,
+            measured_at_ms: now_ms(),
+            transport: Some("kdn".into()),
+            label: Some("Measured 9.4 Gbps KDN".into()),
+        })
+        .await;
+
+        let snap2 = reg.snapshot().await;
+        assert_eq!(snap2.links.len(), 4);
+        let kdn_measured = snap2
+            .links
+            .iter()
+            .find(|l| l.from_node == "bms-910b-01" && l.to_node == "ms001")
+            .unwrap();
+        assert!((kdn_measured.bandwidth_gbps - 9.4).abs() < 1e-6);
+        assert!((kdn_measured.rtt_ms - 1.35).abs() < 1e-6);
+        assert_eq!(kdn_measured.label.as_deref(), Some("Measured 9.4 Gbps KDN"));
     }
 }

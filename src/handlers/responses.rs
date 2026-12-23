@@ -832,27 +832,40 @@ pub async fn responses_create(
                 crate::error::render_error(res, sc, &msg, "invalid_request_error");
                 return Ok(());
             }
-            let body_len_est = body.to_string().len() / 4;
-            let live_link = state
-                .topology_registry
-                .snapshot()
-                .await
-                .links
-                .into_iter()
-                .next()
-                .map(|l| crate::backend::KdnLinkTelemetry::from_inter_node_link(&l));
+            let body_str = body.to_string();
+            let body_len_est = body_str.len() / 4;
+            let topo_links = state.topology_registry.snapshot().await.links;
+            let live_link = crate::backend::select_best_kdn_link(&topo_links);
+            let ctx_id = body
+                .pointer("/x_ominix_cache/ctx_id")
+                .or_else(|| body.get("previous_response_id"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
             let route_req = crate::backend::KdnRouteRequest {
                 model_id: model,
                 prefix_key: crate::backend::extract_prefix_key_from_responses(&body),
                 preferred_replica_id: None,
-                strict_preferred: false,
+                strict_preferred: body.get("previous_response_id").is_some(),
                 estimated_prompt_tokens: Some(body_len_est),
-                require_vision: body.to_string().contains("input_image")
-                    || body.to_string().contains("image_url"),
-                link: live_link,
+                require_vision: body_str.contains("input_image")
+                    || body_str.contains("image_url"),
+                link: live_link.clone(),
             };
-            let lease = match state.kdn_router.select_and_lease(&route_req).await {
-                Ok(l) => l,
+            let orch_out = match state
+                .kdn_router
+                .orchestrate_prefill_and_lease(crate::backend::KdnOrchestrationRequest {
+                    route: route_req,
+                    total_prompt_tokens: body_len_est,
+                    cached_edge_tokens: 0,
+                    ctx_id,
+                    prompt_token_ids: None,
+                    explicit_chunk_ids: None,
+                    link: live_link,
+                    prefill_http_body: None,
+                })
+                .await
+            {
+                Ok(out) => out,
                 Err(err) => {
                     let sc = salvo::http::StatusCode::from_u16(err.status)
                         .unwrap_or(salvo::http::StatusCode::SERVICE_UNAVAILABLE);
@@ -860,6 +873,32 @@ pub async fn responses_create(
                     return Ok(());
                 }
             };
+            if let Some(policy) = orch_out.transfer_policy {
+                if let Ok(hv) = format!("{policy:?}").parse() {
+                    res.headers_mut().insert("x-ominix-kdn-policy", hv);
+                }
+            }
+            if let Some(ref hint) = orch_out.swa_hint {
+                if let Ok(hv) = hint.swa_tail_tokens.to_string().parse() {
+                    res.headers_mut().insert("x-ominix-kdn-swa-tail", hv);
+                }
+            }
+            if let Some(ref origin_id) = orch_out.origin_replica_id {
+                if !orch_out.used_fallback {
+                    if let Ok(hv) = origin_id.parse() {
+                        res.headers_mut().insert("x-ominix-kdn-origin", hv);
+                    }
+                }
+            }
+            if let Some(ref imported_ctx) = orch_out.imported_ctx_id {
+                if let Ok(hv) = imported_ctx.parse() {
+                    res.headers_mut().insert("x-ominix-kdn-ctx-id", hv);
+                }
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("x_ominix_kdn_ctx_id".into(), json!(imported_ctx));
+                }
+            }
+            let lease = orch_out.decode_lease;
             if lease.capabilities.supports_responses_api {
                 let replica_id = lease.replica_id.clone();
                 if let Ok(hv) = replica_id.parse() {

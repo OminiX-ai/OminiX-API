@@ -25,6 +25,8 @@
   - `X-OminiX-Node-Id`
   - `X-OminiX-Kdn-Policy` (`FullLossless` | `ElideSwaTailLossless` | `AsymmetricWan`)
   - `X-OminiX-Kdn-Swa-Tail` (trailing SWA window tokens recomputed locally on Edge)
+  - `X-OminiX-Kdn-Origin` (OriginPrefill replica ID when cross-hardware KDN offload succeeded)
+  - `X-OminiX-Kdn-Ctx-Id` (Edge-hydrated KV context ID returned by `POST /v1/oasp/kv/import`)
   - `X-OminiX-Cluster-Epoch`
 
 ### Dual SSE + WebSocket Streaming
@@ -201,7 +203,9 @@ SSE event name: `topology`.
       "rtt_ms": 1.0,
       "bandwidth_gbps": 9.4,
       "packet_loss_pct": 0.0,
-      "measured_at_ms": 1766450000000
+      "measured_at_ms": 1766450000000,
+      "transport": "kdn",
+      "label": "10 GbE KDN Origin→Edge"
     }
   ]
 }

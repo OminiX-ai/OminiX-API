@@ -20,7 +20,7 @@ pub use catalog::{
 #[allow(unused_imports)]
 pub use kdn_prefill::{
     KdnDataPlaneMetrics, KdnLinkTelemetry, KdnOrchestrationOutcome, KdnOrchestrationRequest,
-    KdnPrefillOrchestrator, resolve_kv_profile,
+    KdnPrefillOrchestrator, resolve_kv_profile, select_best_kdn_link,
 };
 #[allow(unused_imports)]
 pub use kdn_router::{

@@ -77,6 +77,24 @@ impl KdnLinkTelemetry {
     }
 }
 
+/// Select the best cross-architecture KDN Origin->Edge link from live topology links
+/// (prefers explicit `transport == "kdn"` over intra-pod RoCE/TB5 links).
+pub fn select_best_kdn_link(links: &[InterNodeLink]) -> Option<KdnLinkTelemetry> {
+    links
+        .iter()
+        .find(|l| l.transport.as_deref() == Some("kdn"))
+        .or_else(|| links.first())
+        .map(KdnLinkTelemetry::from_inter_node_link)
+}
+
+fn transfer_policy_wire_str(policy: TransferPolicy) -> &'static str {
+    match policy {
+        TransferPolicy::FullLossless => "full_lossless",
+        TransferPolicy::ElideSwaTailLossless => "elide_swa_tail_lossless",
+        TransferPolicy::AsymmetricWan => "asymmetric_wan",
+    }
+}
+
 /// Real L3 KDN data-plane metrics exposed via `/v1/ops/telemetry` and Prometheus `/metrics`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KdnDataPlaneMetrics {
@@ -221,6 +239,8 @@ pub struct KdnOrchestrationRequest {
     pub total_prompt_tokens: usize,
     /// Number of prefix tokens already known to be warm on the target edge replica.
     pub cached_edge_tokens: usize,
+    /// Optional OASP/engine context ID (`ctx_id`) for `/v1/oasp/kv/export` & `/v1/oasp/kv/import`.
+    pub ctx_id: Option<String>,
     /// Optional explicit prompt token IDs for exact [`lmkdn::PrefixChainHasher`] `ChunkId` derivation.
     pub prompt_token_ids: Option<Vec<i32>>,
     /// Optional explicit `ChunkId`s to transfer from Origin -> Edge (overrides token hashing).
@@ -239,6 +259,10 @@ pub struct KdnOrchestrationOutcome {
     pub transfer_policy: Option<TransferPolicy>,
     pub swa_hint: Option<SwaRecomputeHint>,
     pub push_report: Option<PipelinePushReport>,
+    /// Context ID returned by Edge `POST /v1/oasp/kv/import` when HTTP KDN hydration succeeded.
+    pub imported_ctx_id: Option<String>,
+    /// Number of KV blocks hydrated on Edge via `POST /v1/oasp/kv/import`.
+    pub hydrated_blocks: usize,
     pub used_fallback: bool,
     pub fallback_reason: Option<String>,
 }
@@ -351,7 +375,7 @@ impl KdnPrefillOrchestrator {
         req: KdnOrchestrationRequest,
     ) -> Result<KdnOrchestrationOutcome, super::traits::BackendError> {
         let link = req.link.clone().unwrap_or_default();
-        let (profile, decision) = self.evaluate_plan(
+        let (_profile, decision) = self.evaluate_plan(
             &req.route.model_id,
             None,
             req.total_prompt_tokens,
@@ -372,6 +396,8 @@ impl KdnPrefillOrchestrator {
                     transfer_policy: None,
                     swa_hint: None,
                     push_report: None,
+                    imported_ctx_id: None,
+                    hydrated_blocks: 0,
                     used_fallback: false,
                     fallback_reason: None,
                 });
@@ -430,12 +456,49 @@ impl KdnPrefillOrchestrator {
                         transfer_policy: Some(policy),
                         swa_hint,
                         push_report: None,
+                        imported_ctx_id: None,
+                        hydrated_blocks: 0,
                         used_fallback: true,
                         fallback_reason: Some(
                             "origin_prefill or edge_decode replica pair not both present; using colocated execution".into(),
                         ),
                     });
                 };
+
+                // Verify `kdn_profile_id` compatibility when both Origin and Edge advertise one
+                // (e.g., both serving `"dsv41-mla-c2-v1"` across 910B Origin & MLX Edge).
+                let origin_profile = origin_lease.capabilities.kdn_profile_id.clone();
+                let edge_profile = edge_lease.capabilities.kdn_profile_id.clone();
+                if let (Some(op), Some(ep)) = (origin_profile.as_deref(), edge_profile.as_deref()) {
+                    if op != ep {
+                        tracing::warn!(
+                            origin_profile = op,
+                            edge_profile = ep,
+                            "OriginPrefill and EdgeDecode kdn_profile_id mismatch; falling back to colocated execution"
+                        );
+                        self.metrics
+                            .prefill_fallbacks_colocated_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        let reason = format!(
+                            "incompatible kdn_profile_id: origin='{op}' vs edge='{ep}'"
+                        );
+                        drop(origin_lease);
+                        return Ok(KdnOrchestrationOutcome {
+                            decision,
+                            decode_lease: edge_lease,
+                            origin_replica_id: None,
+                            transfer_policy: Some(policy),
+                            swa_hint,
+                            push_report: None,
+                            imported_ctx_id: None,
+                            hydrated_blocks: 0,
+                            used_fallback: true,
+                            fallback_reason: Some(reason),
+                        });
+                    }
+                }
+                let matched_profile = origin_profile.as_deref().or(edge_profile.as_deref());
+                let profile = resolve_kv_profile(&req.route.model_id, matched_profile);
 
                 let origin_rid = origin_lease.replica_id.clone();
                 let origin_node = origin_lease.node_id.clone();
@@ -560,6 +623,8 @@ impl KdnPrefillOrchestrator {
                                 transfer_policy: Some(policy),
                                 swa_hint,
                                 push_report: Some(report),
+                                imported_ctx_id: req.ctx_id.clone(),
+                                hydrated_blocks: 0,
                                 used_fallback: false,
                                 fallback_reason: None,
                             });
@@ -582,6 +647,8 @@ impl KdnPrefillOrchestrator {
                                 transfer_policy: Some(policy),
                                 swa_hint,
                                 push_report: None,
+                                imported_ctx_id: None,
+                                hydrated_blocks: 0,
                                 used_fallback: true,
                                 fallback_reason: Some(err.to_string()),
                             });
@@ -589,8 +656,254 @@ impl KdnPrefillOrchestrator {
                     }
                 }
 
-                // HTTP-only Origin warm-up path (no TCP KDN socket configured on Edge yet):
-                // Send a lightweight 1-token prefill warm-up to Origin if body supplied, then hand off to Edge.
+                // Engine-side HTTP KDN Control-Plane path (Milestone 3):
+                // POST /v1/oasp/kv/export on OriginPrefill (Ascend 910B) ->
+                // POST /v1/oasp/kv/import on EdgeDecode (Mac Studio MLX),
+                // matching the canonical `w3`/`w5` wire contract with safe colocated fallback.
+                let kdn_http_supported = matched_profile.is_some()
+                    || (origin_lease.capabilities.supports_kv_directory
+                        && edge_lease.capabilities.supports_kv_directory);
+                if kdn_http_supported
+                    && (req.ctx_id.is_some()
+                        || req.prompt_token_ids.is_some()
+                        || !chunk_ids.is_empty())
+                {
+                    let chunk_ids_hex: Vec<String> =
+                        chunk_ids.iter().map(ChunkId::to_hex).collect();
+                    let mut export_body = json!({
+                        "policy": transfer_policy_wire_str(policy),
+                        "target_node_id": edge_node,
+                        "return_base64": !edge_has_tcp,
+                    });
+                    if let Some(ref cid) = req.ctx_id {
+                        export_body["ctx_id"] = json!(cid);
+                    }
+                    if let Some(ref toks) = req.prompt_token_ids {
+                        export_body["prompt_tokens"] = json!(toks);
+                    }
+                    if !chunk_ids_hex.is_empty() {
+                        export_body["chunk_ids"] = json!(chunk_ids_hex);
+                    }
+                    if let Some(ref target_tcp) = edge_lease.capabilities.kdn_tcp_addr {
+                        export_body["target_tcp_addr"] = json!(target_tcp);
+                    }
+
+                    match origin_lease.backend.kv_export(export_body).await {
+                        Ok(export_val) if export_val.get("ok").and_then(|v| v.as_bool()) != Some(false) => {
+                            let mut import_body = json!({
+                                "pin_ttl_ms": 120_000u64,
+                            });
+                            if let Some(ref cid) = req.ctx_id {
+                                import_body["ctx_id"] = json!(cid);
+                            }
+                            if let Some(ref toks) = req.prompt_token_ids {
+                                import_body["prompt_tokens"] = json!(toks);
+                            }
+                            let exported_chunks_arr = export_val
+                                .get("chunks")
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            if !exported_chunks_arr.is_empty() {
+                                import_body["chunks"] = serde_json::Value::Array(exported_chunks_arr);
+                            }
+                            if let Some(b64_arr) = export_val.get("chunks_base64") {
+                                import_body["chunks_base64"] = b64_arr.clone();
+                            }
+                            if let Some(ref src_tcp) = origin_lease.capabilities.kdn_tcp_addr {
+                                import_body["source_tcp_addr"] = json!(src_tcp);
+                            }
+                            if !chunk_ids_hex.is_empty() {
+                                import_body["chunk_ids"] = json!(chunk_ids_hex);
+                            }
+
+                            match edge_lease.backend.kv_import(import_body).await {
+                                Ok(import_val)
+                                    if import_val.get("ok").and_then(|v| v.as_bool()) != Some(false) =>
+                                {
+                                    let exported_chunks = export_val
+                                        .get("exported_chunks")
+                                        .and_then(|v| v.as_u64())
+                                        .or_else(|| {
+                                            import_val
+                                                .get("hydrated_chunks")
+                                                .and_then(|v| v.as_u64())
+                                        })
+                                        .unwrap_or(chunk_ids.len() as u64);
+                                    let dedup_chunks = import_val
+                                        .get("deduplicated_chunks")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0);
+                                    let wire_bytes = export_val
+                                        .get("wire_frame_bytes")
+                                        .and_then(|v| v.as_u64())
+                                        .or_else(|| {
+                                            import_val
+                                                .get("wire_bytes_imported")
+                                                .and_then(|v| v.as_u64())
+                                        })
+                                        .unwrap_or(0);
+                                    let raw_bytes = export_val
+                                        .get("raw_bf16_bytes")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or_else(|| raw_bf16_estimate.max(wire_bytes));
+                                    let hydrated_blocks = import_val
+                                        .get("hydrated_blocks")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(exported_chunks)
+                                        as usize;
+                                    let imported_ctx_id = import_val
+                                        .get("ctx_id")
+                                        .and_then(|v| v.as_str())
+                                        .map(str::to_string);
+                                    let effective_swa_hint = import_val
+                                        .get("swa_recompute_hint")
+                                        .or_else(|| export_val.get("swa_recompute_hint"))
+                                        .and_then(|v| serde_json::from_value::<SwaRecomputeHint>(v.clone()).ok())
+                                        .or(swa_hint);
+
+                                    self.metrics
+                                        .prefill_offloads_succeeded_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    self.metrics
+                                        .kdn_chunks_transferred_total
+                                        .fetch_add(exported_chunks, Ordering::Relaxed);
+                                    self.metrics
+                                        .kdn_chunks_deduplicated_total
+                                        .fetch_add(dedup_chunks, Ordering::Relaxed);
+                                    self.metrics
+                                        .kdn_wire_bytes_transferred_total
+                                        .fetch_add(wire_bytes, Ordering::Relaxed);
+                                    if wire_bytes > 0 {
+                                        let raw_ref = raw_bytes.max(wire_bytes);
+                                        self.metrics
+                                            .kdn_raw_bytes_before_compression_total
+                                            .fetch_add(raw_ref, Ordering::Relaxed);
+                                        self.metrics
+                                            .kdn_compression_bytes_saved_total
+                                            .fetch_add(
+                                                raw_ref.saturating_sub(wire_bytes),
+                                                Ordering::Relaxed,
+                                            );
+                                    }
+                                    if exported_chunks > 0 || dedup_chunks > 0 {
+                                        self.metrics
+                                            .l15_hits_total
+                                            .fetch_add(exported_chunks.max(dedup_chunks), Ordering::Relaxed);
+                                    }
+
+                                    drop(origin_lease);
+                                    return Ok(KdnOrchestrationOutcome {
+                                        decision,
+                                        decode_lease: edge_lease,
+                                        origin_replica_id: Some(origin_rid),
+                                        transfer_policy: Some(policy),
+                                        swa_hint: effective_swa_hint,
+                                        push_report: None,
+                                        imported_ctx_id,
+                                        hydrated_blocks,
+                                        used_fallback: false,
+                                        fallback_reason: None,
+                                    });
+                                }
+                                Ok(import_err_val) => {
+                                    let reason = format!(
+                                        "edge /v1/oasp/kv/import rejected transfer: {import_err_val}"
+                                    );
+                                    tracing::warn!(origin = %origin_rid, edge = %edge_lease.replica_id, "{reason}; falling back to colocated execution");
+                                    self.metrics
+                                        .prefill_fallbacks_colocated_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    drop(origin_lease);
+                                    return Ok(KdnOrchestrationOutcome {
+                                        decision,
+                                        decode_lease: edge_lease,
+                                        origin_replica_id: Some(origin_rid),
+                                        transfer_policy: Some(policy),
+                                        swa_hint,
+                                        push_report: None,
+                                        imported_ctx_id: None,
+                                        hydrated_blocks: 0,
+                                        used_fallback: true,
+                                        fallback_reason: Some(reason),
+                                    });
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        origin = %origin_rid,
+                                        edge = %edge_lease.replica_id,
+                                        error = %err,
+                                        "edge /v1/oasp/kv/import unavailable; falling back safely to colocated execution"
+                                    );
+                                    self.metrics
+                                        .prefill_fallbacks_colocated_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    drop(origin_lease);
+                                    return Ok(KdnOrchestrationOutcome {
+                                        decision,
+                                        decode_lease: edge_lease,
+                                        origin_replica_id: Some(origin_rid),
+                                        transfer_policy: Some(policy),
+                                        swa_hint,
+                                        push_report: None,
+                                        imported_ctx_id: None,
+                                        hydrated_blocks: 0,
+                                        used_fallback: true,
+                                        fallback_reason: Some(err.message),
+                                    });
+                                }
+                            }
+                        }
+                        Ok(export_err_val) => {
+                            let reason = format!(
+                                "origin /v1/oasp/kv/export rejected transfer: {export_err_val}"
+                            );
+                            tracing::warn!(origin = %origin_rid, edge = %edge_lease.replica_id, "{reason}; falling back to colocated execution");
+                            self.metrics
+                                .prefill_fallbacks_colocated_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            drop(origin_lease);
+                            return Ok(KdnOrchestrationOutcome {
+                                decision,
+                                decode_lease: edge_lease,
+                                origin_replica_id: Some(origin_rid),
+                                transfer_policy: Some(policy),
+                                swa_hint,
+                                push_report: None,
+                                imported_ctx_id: None,
+                                hydrated_blocks: 0,
+                                used_fallback: true,
+                                fallback_reason: Some(reason),
+                            });
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                origin = %origin_rid,
+                                edge = %edge_lease.replica_id,
+                                error = %err,
+                                "origin /v1/oasp/kv/export unavailable; falling back safely to colocated execution"
+                            );
+                            self.metrics
+                                .prefill_fallbacks_colocated_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            drop(origin_lease);
+                            return Ok(KdnOrchestrationOutcome {
+                                decision,
+                                decode_lease: edge_lease,
+                                origin_replica_id: Some(origin_rid),
+                                transfer_policy: Some(policy),
+                                swa_hint,
+                                push_report: None,
+                                imported_ctx_id: None,
+                                hydrated_blocks: 0,
+                                used_fallback: true,
+                                fallback_reason: Some(err.message),
+                            });
+                        }
+                    }
+                }
+
+                // HTTP-only Origin warm-up path (engines without KDN export/import or TCP port):
                 if let Some(raw_body) = req.prefill_http_body {
                     let warm_body = prepare_prefill_warmup_body(&raw_body);
                     match origin_lease
@@ -610,6 +923,8 @@ impl KdnPrefillOrchestrator {
                                 transfer_policy: Some(policy),
                                 swa_hint,
                                 push_report: None,
+                                imported_ctx_id: None,
+                                hydrated_blocks: 0,
                                 used_fallback: false,
                                 fallback_reason: None,
                             });
@@ -626,6 +941,8 @@ impl KdnPrefillOrchestrator {
                                 transfer_policy: Some(policy),
                                 swa_hint,
                                 push_report: None,
+                                imported_ctx_id: None,
+                                hydrated_blocks: 0,
                                 used_fallback: true,
                                 fallback_reason: Some(err.message),
                             });
@@ -633,7 +950,7 @@ impl KdnPrefillOrchestrator {
                     }
                 }
 
-                // No TCP KDN endpoint and no HTTP prefill body: hand off cleanly to Origin directly.
+                // No KDN transport/endpoint available: hand off cleanly to Origin directly.
                 self.metrics
                     .prefill_fallbacks_colocated_total
                     .fetch_add(1, Ordering::Relaxed);
@@ -645,9 +962,11 @@ impl KdnPrefillOrchestrator {
                     transfer_policy: Some(policy),
                     swa_hint,
                     push_report: None,
+                    imported_ctx_id: None,
+                    hydrated_blocks: 0,
                     used_fallback: true,
                     fallback_reason: Some(
-                        "no LMKDN TCP endpoint configured on edge; running colocated on origin".into(),
+                        "no LMKDN TCP or HTTP export/import endpoint configured; running colocated on origin".into(),
                     ),
                 })
             }
