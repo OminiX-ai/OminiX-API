@@ -343,6 +343,15 @@ pub(crate) async fn execute_responses_local(
     state: &AppState,
     body: &Value,
 ) -> Result<(Value, Vec<(String, String, String, String)>), (u16, String)> {
+    let requested_model = body.get("model").and_then(Value::as_str).unwrap_or("");
+    if let Some(cluster) = state
+        .ascend_cluster
+        .as_ref()
+        .filter(|c| c.routes_model(requested_model))
+    {
+        return cluster.execute_responses_turn(state, body).await;
+    }
+
     let _guard = InflightGuard::acquire(&state.active_responses);
 
     let prev_anchor = if let Some(prev_id) = body.get("previous_response_id").and_then(Value::as_str)
@@ -1333,6 +1342,9 @@ async fn handle_responses_websocket(mut ws: WebSocket, state: AppState) {
 
 /// Build an ADR 0002 `engine/state` telemetry snapshot from live `AppState`.
 async fn build_engine_state_params(state: &AppState) -> Value {
+    if let Some(cluster) = state.ascend_cluster.as_ref() {
+        return cluster.build_oasp_engine_state(state).await;
+    }
     if let Some(cluster) = state.cluster.as_ref() {
         let reps = cluster.oasp_replicas_json().await;
         if !reps.is_empty() {
@@ -1760,6 +1772,7 @@ mod tests {
             download_cancel_flags: Default::default(),
             server_config: Arc::new(ServerConfig::default()),
             sglang_router: None,
+            ascend_cluster: None,
             ascend_config: None,
             ascend_tts_backend: None,
             response_store: Arc::new(RwLock::new(ResponseStore::default())),
@@ -1802,6 +1815,7 @@ mod tests {
                                 message: ChatMessage {
                                     role: "assistant".into(),
                                     content: None,
+                                    reasoning_content: None,
                                     tool_calls: Some(vec![ToolCall {
                                         id: "call_metric_1".into(),
                                         call_type: "function".into(),
@@ -1839,6 +1853,7 @@ mod tests {
                                 message: ChatMessage {
                                     role: "assistant".into(),
                                     content: Some(MessageContent::Text("Q4 ARR is $42.5M.".into())),
+                                    reasoning_content: None,
                                     tool_calls: None,
                                     tool_call_id: None,
                                 },

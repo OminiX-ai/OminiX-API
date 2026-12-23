@@ -565,11 +565,19 @@ fn download_from_modelscope(
         std::fs::create_dir_all(output_dir)
             .map_err(|e| format!("Failed to create output directory: {}", e))?;
 
-        let (converted, unmapped) =
-            mlx_rs_core::convert::convert_paraformer(input_dir, output_dir)
-                .map_err(|e| format!("Conversion failed: {}", e))?;
+        #[cfg(feature = "mlx")]
+        {
+            let (converted, unmapped) =
+                mlx_rs_core::convert::convert_paraformer(input_dir, output_dir)
+                    .map_err(|e| format!("Conversion failed: {}", e))?;
 
-        tracing::info!("Converted {} tensors ({} unmapped)", converted, unmapped);
+            tracing::info!("Converted {} tensors ({} unmapped)", converted, unmapped);
+        }
+        #[cfg(not(feature = "mlx"))]
+        {
+            let _ = (input_dir, output_dir);
+            return Err("Paraformer PyTorch -> MLX conversion requires the `mlx` feature".to_string());
+        }
 
         // Update progress to 100%
         tracker.downloaded_bytes = tracker.total_bytes;

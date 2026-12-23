@@ -36,6 +36,7 @@ fn test_state(inference_tx: mpsc::Sender<InferenceRequest>, replay_cap: usize) -
         download_cancel_flags: Default::default(),
         server_config: Arc::new(ServerConfig::default()),
         sglang_router: None,
+        ascend_cluster: None,
         ascend_config: None,
         ascend_tts_backend: None,
         response_store: Arc::new(RwLock::new(ResponseStore::default())),
@@ -104,6 +105,7 @@ async fn oasp_phase1_conformance_idempotency_acl_groups_and_bounded_replay() {
                             message: ChatMessage {
                                 role: "assistant".into(),
                                 content: Some(MessageContent::Text(format!("reply:{last}"))),
+                                reasoning_content: None,
                                 tool_calls: None,
                                 tool_call_id: None,
                             },
@@ -739,6 +741,7 @@ async fn oasp_sdk_rs_client_end_to_end_wire_parity() {
                         message: ChatMessage {
                             role: "assistant".into(),
                             content: Some(MessageContent::Text(format!("sdk-ok:{last}"))),
+                            reasoning_content: None,
                             tool_calls: None,
                             tool_call_id: None,
                         },

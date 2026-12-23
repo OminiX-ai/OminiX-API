@@ -82,7 +82,16 @@ pub(super) async fn handle_task_reprioritize(
             return;
         }
     };
-    if let Some(rid) = replica_id.as_deref() {
+    if let Some(ascend) = state.ascend_cluster.as_ref().filter(|c| {
+        replica_id
+            .as_deref()
+            .is_some_and(|rid| c.replica_index_by_id(rid).is_some())
+            || (state.cluster.is_none() && state.responses_upstream.is_none())
+    }) {
+        let _ = ascend
+            .reprioritize_task(replica_id.as_deref(), &tid, eff_prio, Some(&eff_class))
+            .await;
+    } else if let Some(rid) = replica_id.as_deref() {
         if let Some(cluster) = state.cluster.as_ref() {
             if let Some(up) = cluster.upstream_for_replica(rid).await {
                 let _ = up.reprioritize_task(&tid, eff_prio, Some(&eff_class)).await;
@@ -476,17 +485,31 @@ pub(super) async fn handle_task_submit(
     let sched_source = resolved_sched.source;
 
     let replica_id = if modality == "asr" || modality == "tts" {
-        "mlx-local-0"
+        "mlx-local-0".to_string()
+    } else if let Some(cluster) = state
+        .ascend_cluster
+        .as_ref()
+        .filter(|c| c.routes_model(&model))
+    {
+        if let Some(ref c) = ctx_rec {
+            if cluster.replica_index_by_id(&c.replica_id).is_some() {
+                c.replica_id.clone()
+            } else {
+                cluster.select_replica(ctx_id.as_deref()).await.1.id.clone()
+            }
+        } else {
+            cluster.select_replica(ctx_id.as_deref()).await.1.id.clone()
+        }
     } else if state.cluster.is_some() {
-        "cluster-pending"
+        "cluster-pending".to_string()
     } else if !state.kdn_router.is_empty().await {
-        "kdn-pending"
+        "kdn-pending".to_string()
     } else if state.responses_upstream.is_some() {
-        "ds4f-0"
+        "ds4f-0".to_string()
     } else if state.sglang_router.is_some() {
-        "sglang-0"
+        "sglang-0".to_string()
     } else {
-        "mlx-local-0"
+        "mlx-local-0".to_string()
     };
 
     let mut body = json!({"model": model, "stream": true});
@@ -509,6 +532,9 @@ pub(super) async fn handle_task_submit(
     }
     if let Some(bounds) = params.pointer("/cache/semantic_boundaries") {
         body["x_ominix_cache"]["semantic_boundaries"] = bounds.clone();
+    }
+    if let Some(ttl) = params.pointer("/cache/pin_ttl_ms").and_then(Value::as_u64) {
+        body["x_ominix_cache"]["pin_ttl_ms"] = json!(ttl);
     }
     if let Some(gen) = params.get("generation") {
         for key in [
@@ -692,6 +718,30 @@ pub(super) async fn handle_task_submit(
             st_exec
                 .oasp_runtime
                 .on_task_terminal(&st_exec, &tid_exec, "failed")
+                .await;
+            return;
+        }
+
+        if let Some(cluster) = st_exec
+            .ascend_cluster
+            .as_ref()
+            .filter(|c| c.routes_model(&model_exec))
+            .cloned()
+        {
+            if let Some(rec) = st_exec.oasp_runtime.tasks.write().await.get_mut(&tid_exec) {
+                rec.replica_id = Some(replica_exec.clone());
+            }
+            cluster
+                .run_oasp_task_streaming(
+                    &st_exec,
+                    &tid_exec,
+                    owner_exec,
+                    parent_ctx_exec,
+                    Some(&replica_exec),
+                    cache_write,
+                    body,
+                    t_submit,
+                )
                 .await;
             return;
         }

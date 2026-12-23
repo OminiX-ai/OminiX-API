@@ -292,17 +292,22 @@ async fn handle_hello(
 
     if let Some(replicas) = eng_state.get("replicas").and_then(Value::as_array) {
         for r in replicas {
+            let ctx_win = r.get("context_window").and_then(Value::as_u64);
             if let Some(ms) = r.get("models").and_then(Value::as_array) {
                 for m in ms {
                     if let Some(mid) = m.as_str() {
                         if seen_models.insert(mid.to_string()) {
-                            models.push(json!({
+                            let mut entry = json!({
                                 "id": mid,
                                 "modality": "llm",
                                 "state": "loaded",
                                 "kv_tiers": ["l1", "l1.5", "l2"],
                                 "preemption_modes": ["pause_in_slot"],
-                            }));
+                            });
+                            if let Some(win) = ctx_win {
+                                entry["context_window"] = json!(win);
+                            }
+                            models.push(entry);
                         }
                     }
                 }

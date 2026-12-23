@@ -263,6 +263,7 @@ pub fn validate_manifest(path: &str) -> eyre::Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "mlx")]
     #[test]
     fn should_have_all_crates_in_registry() {
         let reg = capability_registry();
@@ -274,6 +275,20 @@ mod tests {
         assert!(reg.contains_key("deepseek-ocr2"), "missing deepseek-ocr2");
     }
 
+    #[cfg(feature = "ascend-vllm")]
+    #[test]
+    fn should_have_ascend_vllm_cluster_in_registry() {
+        let reg = capability_registry();
+        let cap = reg
+            .get("ascend-vllm-cluster")
+            .expect("missing ascend-vllm-cluster");
+        assert_eq!(cap.category, "llm");
+        assert!(cap.capabilities.contains(&"oasp_v1".to_string()));
+        assert!(cap.capabilities.contains(&"ascend_8x910b".to_string()));
+        assert!(cap.capabilities.contains(&"ascend_2x8x910b".to_string()));
+    }
+
+    #[cfg(feature = "mlx")]
     #[test]
     fn should_have_all_categories() {
         let reg = registry_by_category();
@@ -285,6 +300,7 @@ mod tests {
         assert!(reg.contains_key("ocr"));
     }
 
+    #[cfg(feature = "mlx")]
     #[test]
     fn should_merge_capabilities_for_same_category() {
         let reg = registry_by_category();
@@ -293,6 +309,7 @@ mod tests {
         assert!(image.capabilities.contains(&"quantization".to_string()));
     }
 
+    #[cfg(feature = "mlx")]
     #[test]
     fn should_satisfy_matching_version() {
         let reqs = vec![Requirement {
@@ -304,6 +321,7 @@ mod tests {
         assert!(errors.is_empty(), "errors: {:?}", errors);
     }
 
+    #[cfg(feature = "mlx")]
     #[test]
     fn should_reject_too_high_version() {
         let reqs = vec![Requirement {
@@ -316,6 +334,7 @@ mod tests {
         assert!(errors[0].contains("does not satisfy"));
     }
 
+    #[cfg(feature = "mlx")]
     #[test]
     fn should_reject_missing_capability() {
         let reqs = vec![Requirement {

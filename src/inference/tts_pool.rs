@@ -12,13 +12,15 @@
 
 use tokio::sync::oneshot;
 
+#[cfg(feature = "mlx")]
 use crate::engines::qwen3_tts;
+#[cfg(feature = "mlx")]
 use crate::model_config::{self, ModelAvailability, ModelCategory};
 use crate::types::{SpeechCloneRequest, SpeechRequest};
 
-
 /// Write raw audio bytes to a temp file for engine consumption.
 /// The caller must keep the `NamedTempFile` alive until inference completes.
+#[cfg(feature = "mlx")]
 fn ref_audio_to_tempfile(bytes: &[u8]) -> eyre::Result<tempfile::NamedTempFile> {
     if bytes.len() < 44 {
         return Err(eyre::eyre!("Reference audio too small ({} bytes)", bytes.len()));
@@ -99,6 +101,10 @@ impl TtsPoolConfig {
 }
 
 // ── Which variant is loaded ───────────────────────────────────────
+
+#[cfg(feature = "mlx")]
+mod mlx_pool {
+use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TtsVariant {
@@ -834,3 +840,7 @@ mod tests {
         );
     }
 }
+}
+
+#[cfg(feature = "mlx")]
+pub use mlx_pool::Qwen3TtsEngines;

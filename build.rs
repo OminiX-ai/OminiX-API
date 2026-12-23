@@ -20,40 +20,65 @@ fn main() {
         .unwrap_or_default();
     println!("cargo:rustc-env=OMINIX_GIT_HASH={git_hash}");
 
-    let mlx_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../OminiX-MLX");
-
-    // Version parity check: OminiX-API and OminiX-MLX must share the same version.
-    let api_version = env!("CARGO_PKG_VERSION");
-    println!("cargo:rerun-if-changed=../OminiX-MLX/Cargo.toml");
-    let mlx_cargo = std::fs::read_to_string(mlx_dir.join("Cargo.toml"))
-        .expect("Cannot read OminiX-MLX/Cargo.toml — is it a sibling directory?");
-    let mlx_version = mlx_cargo
-        .lines()
-        .find(|l| l.starts_with("version") && !l.contains('#'))
-        .and_then(|l| l.split_once('='))
-        .map(|(_, v)| v.trim().trim_matches('"').to_string())
-        .expect("Cannot parse version from OminiX-MLX/Cargo.toml");
-    if api_version != mlx_version {
-        panic!(
-            "Version mismatch: OminiX-API={} but OminiX-MLX={}. Both must be the same.",
-            api_version, mlx_version
-        );
-    }
-
-    // Find all ominix.toml files
+    // Find all ominix.toml files when the local MLX feature is enabled
     let mut manifests: BTreeMap<String, ManifestData> = BTreeMap::new();
+    let api_version = env!("CARGO_PKG_VERSION");
 
-    if let Ok(entries) = std::fs::read_dir(&mlx_dir) {
-        for entry in entries.flatten() {
-            let manifest_path = entry.path().join("ominix.toml");
-            if manifest_path.exists() {
-                // Re-run build if any manifest changes
-                println!("cargo:rerun-if-changed={}", manifest_path.display());
-                if let Some(data) = parse_manifest(&manifest_path) {
-                    manifests.insert(data.name.clone(), data);
+    if std::env::var_os("CARGO_FEATURE_MLX").is_some() {
+        let mlx_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../OminiX-MLX");
+
+        // Version parity check: OminiX-API and OminiX-MLX must share the same version.
+        println!("cargo:rerun-if-changed=../OminiX-MLX/Cargo.toml");
+        let mlx_cargo = std::fs::read_to_string(mlx_dir.join("Cargo.toml"))
+            .expect("Cannot read OminiX-MLX/Cargo.toml — is it a sibling directory?");
+        let mlx_version = mlx_cargo
+            .lines()
+            .find(|l| l.starts_with("version") && !l.contains('#'))
+            .and_then(|l| l.split_once('='))
+            .map(|(_, v)| v.trim().trim_matches('"').to_string())
+            .expect("Cannot parse version from OminiX-MLX/Cargo.toml");
+        if api_version != mlx_version {
+            panic!(
+                "Version mismatch: OminiX-API={} but OminiX-MLX={}. Both must be the same.",
+                api_version, mlx_version
+            );
+        }
+
+        if let Ok(entries) = std::fs::read_dir(&mlx_dir) {
+            for entry in entries.flatten() {
+                let manifest_path = entry.path().join("ominix.toml");
+                if manifest_path.exists() {
+                    // Re-run build if any manifest changes
+                    println!("cargo:rerun-if-changed={}", manifest_path.display());
+                    if let Some(data) = parse_manifest(&manifest_path) {
+                        manifests.insert(data.name.clone(), data);
+                    }
                 }
             }
         }
+    }
+
+    if std::env::var_os("CARGO_FEATURE_ASCEND_VLLM").is_some() {
+        manifests.insert(
+            "ascend-vllm-cluster".to_string(),
+            ManifestData {
+                name: "ascend-vllm-cluster".to_string(),
+                version: api_version.to_string(),
+                category: "llm".to_string(),
+                description: "Huawei Ascend 8x910B / 2x8x910B vLLM-Ascend cluster router with OASP/1.0-draft and mode switching".to_string(),
+                capabilities: vec![
+                    "chat".to_string(),
+                    "streaming".to_string(),
+                    "tool_calling".to_string(),
+                    "reasoning".to_string(),
+                    "responses".to_string(),
+                    "oasp_v1".to_string(),
+                    "ascend_8x910b".to_string(),
+                    "ascend_2x8x910b".to_string(),
+                    "mode_switching".to_string(),
+                ],
+            },
+        );
     }
 
     // Generate Rust code

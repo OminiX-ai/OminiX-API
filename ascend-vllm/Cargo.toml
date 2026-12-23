@@ -1,0 +1,62 @@
+# Standalone Ascend Linux / cross-platform build manifest for `ominix-api`.
+#
+# Follows the same `[workspace]` isolation pattern as `qwen-tts-ascend-sys/Cargo.toml`
+# so Linux Ascend hosts (8x910B / 2x8x910B) can build and test `src/` directly
+# without needing a sibling macOS `../OminiX-MLX` checkout.
+#
+# Usage:
+#   cargo test  --manifest-path ascend-vllm/Cargo.toml
+#   cargo build --release --manifest-path ascend-vllm/Cargo.toml
+[workspace]
+
+[package]
+name = "ominix-api"
+version = "1.2.0"
+edition = "2021"
+description = "OpenAI + OASP/1.0-draft API server for Huawei Ascend 8x910B / 2x8x910B vLLM-Ascend clusters"
+license = "MIT OR Apache-2.0"
+build = "../build.rs"
+
+[features]
+default = ["ascend-vllm"]
+ascend-vllm = []
+mlx = []
+ggml = []
+ascend-tts-ffi = []
+
+[dependencies]
+# HTTP Server
+salvo = { version = "0.81.0", default-features = false, features = [
+    "affix-state", "cors", "server", "http1", "http2", "websocket", "sse"
+] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+async-stream = "0.3"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Versioning
+semver = "1"
+toml = "0.8"
+
+# Utilities
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+eyre = "0.6"
+thiserror = "1"
+hex = "0.4"
+base64 = "0.22"
+tempfile = "3"
+dirs = "6.0"
+image = "0.25"
+
+# HTTP client (pure-Rust TLS for Ascend/SGLang/OASP upstreams)
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "stream", "rustls-tls"] }
+
+[[bin]]
+name = "ominix-api"
+path = "../src/main.rs"

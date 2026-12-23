@@ -535,7 +535,16 @@ impl OaspRuntime {
                     None
                 }
             };
-            if let Some(rid) = replica_id.as_deref() {
+            if let Some(ascend) = state.ascend_cluster.as_ref().filter(|c| {
+                replica_id
+                    .as_deref()
+                    .is_some_and(|rid| c.replica_index_by_id(rid).is_some())
+                    || (state.cluster.is_none() && state.responses_upstream.is_none())
+            }) {
+                let _ = ascend
+                    .reprioritize_task(replica_id.as_deref(), &straggler_id, promoted_prio, Some("interactive"))
+                    .await;
+            } else if let Some(rid) = replica_id.as_deref() {
                 if let Some(cluster) = state.cluster.as_ref() {
                     if let Some(up) = cluster.upstream_for_replica(rid).await {
                         let _ = up
@@ -565,7 +574,7 @@ impl OaspRuntime {
         }
     }
 
-    pub(super) async fn on_task_terminal(&self, state: &AppState, task_id: &str, outcome: &str) {
+    pub(crate) async fn on_task_terminal(&self, state: &AppState, task_id: &str, outcome: &str) {
         let group_id = {
             let tasks = self.tasks.read().await;
             tasks.get(task_id).and_then(|t| t.group_id.clone())
@@ -603,6 +612,10 @@ impl OaspRuntime {
 /// Build an ADR 0003 `engine/state` snapshot matching `oasp_sdk::EngineState`,
 /// incorporating live `ClusterScheduler`, `KdnRouter`, and upstream telemetry.
 pub async fn build_oasp_engine_state(state: &AppState) -> Value {
+    if let Some(cluster) = state.ascend_cluster.as_ref() {
+        return cluster.build_oasp_engine_state(state).await;
+    }
+
     let active_local = state.active_responses.load(Ordering::Relaxed);
     let stored_local = state.response_store.read().await.len();
     let ctx_count = state.oasp_runtime.contexts.read().await.len();

@@ -124,7 +124,20 @@ pub async fn quantize_model(req: &mut Request, res: &mut Response) {
     let model_id = request.model_id.clone();
     tracing::info!("Quantizing FLUX model: {}", model_id);
 
+    #[cfg(not(feature = "mlx"))]
+    {
+        let _ = model_id;
+        render_error(
+            res,
+            salvo::http::StatusCode::NOT_IMPLEMENTED,
+            "FLUX MLX quantization requires the `mlx` feature (Apple Silicon only)",
+            "unsupported_feature",
+        );
+        return;
+    }
+
     // Run quantization in a blocking thread (it's CPU/memory intensive)
+    #[cfg(feature = "mlx")]
     let result = tokio::task::spawn_blocking(move || -> eyre::Result<String> {
         use flux_klein_mlx::quantize_and_save_flux_klein;
 
@@ -179,6 +192,7 @@ pub async fn quantize_model(req: &mut Request, res: &mut Response) {
     })
     .await;
 
+    #[cfg(feature = "mlx")]
     match result {
         Ok(Ok(msg)) => {
             res.render(Json(serde_json::json!({ "status": "success", "message": msg })));

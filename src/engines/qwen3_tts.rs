@@ -4,9 +4,12 @@
 //! audio clip is processed by ECAPA-TDNN to extract a speaker embedding,
 //! which conditions the TTS generation to match the reference speaker.
 
+#[cfg(feature = "mlx")]
 use eyre::{Context, Result};
+#[cfg(feature = "mlx")]
 use qwen3_tts_mlx::{Synthesizer, SynthesizeOptions};
 
+#[cfg(feature = "mlx")]
 use crate::types::SpeechRequest;
 
 /// Minimum characters before emitting a segment. Fragments shorter than this
@@ -133,10 +136,12 @@ pub fn nonempty_instruct(instruct: Option<&str>) -> Option<&str> {
 
 
 /// Qwen3-TTS inference engine.
+#[cfg(feature = "mlx")]
 pub struct Qwen3TtsEngine {
     synthesizer: Synthesizer,
 }
 
+#[cfg(feature = "mlx")]
 impl Qwen3TtsEngine {
     /// Load the Qwen3-TTS model from a directory.
     /// Use a Base model for voice cloning (includes ECAPA-TDNN speaker encoder).

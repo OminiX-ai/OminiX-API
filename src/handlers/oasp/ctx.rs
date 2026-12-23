@@ -105,7 +105,17 @@ pub(super) async fn handle_ctx_pin(
                     .register_ctx_pin(ctx_id.to_string(), replica_id.clone(), until)
                     .await;
             }
+            if let Some(ascend) = state.ascend_cluster.clone() {
+                let key = anchor_id.clone().unwrap_or_else(|| ctx_id.to_string());
+                tokio::spawn(async move {
+                    let _ = ascend.pin_engine_ctx(&key, ttl_ms).await;
+                });
+            }
             // Passthrough native physical KV pin to OASP-native backends (e.g. dsv41-ascend-serve).
+            if let Some(ascend) = state.ascend_cluster.as_ref() {
+                let key = anchor_id.as_deref().unwrap_or(ctx_id);
+                ascend.unpin_engine_ctx(key, false).await;
+            }
             if let Some(backend) = state.kdn_router.get_backend(&replica_id).await {
                 if backend.capabilities().supports_kv_pin {
                     let target_id = anchor_id.as_deref().unwrap_or(ctx_id);
@@ -155,6 +165,10 @@ pub(super) async fn handle_ctx_unpin(
             }
             if let Some(cluster) = state.cluster.as_ref() {
                 cluster.remove_ctx_pin(ctx_id).await;
+            }
+            if let Some(ascend) = state.ascend_cluster.as_ref() {
+                let key = anchor_id.as_deref().unwrap_or(ctx_id);
+                ascend.unpin_engine_ctx(key, false).await;
             }
             if let Some(backend) = state.kdn_router.get_backend(&replica_id).await {
                 if backend.capabilities().supports_kv_pin {
@@ -213,9 +227,31 @@ pub(super) async fn handle_ctx_hint(
             _ => {}
         }
         let cur_tier = rec.tier.clone();
+        let anchor_id = rec.anchor_id.clone();
         let replica_id = rec.replica_id.clone();
         let token_count = rec.token_count;
+        let eta_ms = params
+            .get("eta_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(60_000)
+            .min(600_000);
         drop(contexts);
+        if let Some(ascend) = state.ascend_cluster.clone() {
+            let key = anchor_id.unwrap_or_else(|| ctx_id.to_string());
+            match hint_state {
+                "tool_wait" | "prefetch" | "active" => {
+                    tokio::spawn(async move {
+                        let _ = ascend.pin_engine_ctx(&key, eta_ms).await;
+                    });
+                }
+                "cold" => {
+                    tokio::spawn(async move {
+                        let _ = ascend.unpin_engine_ctx(&key, false).await;
+                    });
+                }
+                _ => {}
+            }
+        }
         if prev_tier != cur_tier {
             let notif = json!({
                 "jsonrpc": "2.0",
@@ -315,8 +351,16 @@ pub(super) async fn handle_ctx_drop(
                     cluster.remove_ctx_pin(did).await;
                 }
             }
+            if let Some(ascend) = state.ascend_cluster.as_ref() {
+                for did in &dropped_ids {
+                    ascend.unpin_engine_ctx(did, true).await;
+                }
+            }
             for (aid, rid) in anchors {
                 state.response_store.write().await.remove(&aid);
+                if let Some(ascend) = state.ascend_cluster.as_ref() {
+                    ascend.unpin_engine_ctx(&aid, true).await;
+                }
                 if let Some(cluster) = state.cluster.as_ref() {
                     if let Some(up) = cluster.upstream_for_replica(&rid).await {
                         let _ = up.delete_id(&aid).await;
@@ -427,6 +471,30 @@ pub(super) async fn handle_ctx_fork(
     let (anchor_id, token_count, cached_tokens, tier, semantic_cp) = if warm == "none" {
         (None, 0u64, 0u64, "cold".to_string(), Value::Null)
     } else if let Some(cluster) = state
+        .ascend_cluster
+        .as_ref()
+        .filter(|c| c.routes_model(&model))
+    {
+        let (rid, aid, in_tok, cached, tier, cp) = cluster
+            .execute_oasp_ctx_fork(
+                state,
+                parent_rec.as_ref().and_then(|p| p.anchor_id.as_deref()),
+                parent_rec.as_ref().map(|p| p.replica_id.as_str()),
+                &body,
+                warm,
+            )
+            .await
+            .map_err(|(code, msg)| {
+                let ec = match code {
+                    -32010 => OaspErrorCode::ContextNotFound,
+                    -32602 => OaspErrorCode::InvalidParams,
+                    _ => OaspErrorCode::UpstreamError,
+                };
+                (ec, msg)
+            })?;
+        selected_replica_id = Some(rid);
+        (aid, in_tok, cached, tier, cp)
+    } else if let Some(cluster) = state
         .cluster
         .as_ref()
         .filter(|_| true)
@@ -489,15 +557,24 @@ pub(super) async fn handle_ctx_fork(
     };
 
     let ctx_id = next_id("ctx");
-    let replica_id = selected_replica_id.unwrap_or_else(|| {
-        if state.responses_upstream.is_some() {
-            "ds4f-0".to_string()
-        } else if state.sglang_router.is_some() {
-            "sglang-0".to_string()
-        } else {
-            "mlx-local-0".to_string()
-        }
-    });
+    let replica_id = if let Some(rid) = selected_replica_id {
+        rid
+    } else if let Some(cluster) = state
+        .ascend_cluster
+        .as_ref()
+        .filter(|c| c.routes_model(&model))
+    {
+        let (_, rep) = cluster
+            .select_replica(parent_ctx_id.as_deref().or(Some(ctx_id.as_str())))
+            .await;
+        rep.id.clone()
+    } else if state.responses_upstream.is_some() {
+        "ds4f-0".to_string()
+    } else if state.sglang_router.is_some() {
+        "sglang-0".to_string()
+    } else {
+        "mlx-local-0".to_string()
+    };
     let pinned_until_ms = pin_ttl_ms.map(|ttl| now_ms().saturating_add(ttl.min(600_000)));
     if let (Some(cluster), Some(until)) = (state.cluster.as_ref(), pinned_until_ms) {
         cluster

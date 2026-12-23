@@ -1,0 +1,88 @@
+task,trial_id,reward,exception,octos_exit,trial_s,agent_s,llm_calls,input_tokens,cache_tokens,cache_hit_pct,output_tokens,octos_error
+terminal-bench/adaptive-rejection-sampler,adaptive-rejection-sampler__WYYbMYx,1.0,AgentTimeoutError,137,934.67,900.18,27,1019991,594432,58.28,72769,
+terminal-bench/bn-fit-modify,bn-fit-modify__S4ofNdn,0.0,,0,151.67,117.19,17,248014,235008,94.76,5628,
+terminal-bench/break-filter-js-from-html,break-filter-js-from-html__yDNS9Qt,1.0,,0,69.94,42.42,9,108984,104960,96.31,3676,
+terminal-bench/build-cython-ext,build-cython-ext__hbqJ62X,1.0,,0,213.49,190.39,43,1170676,1134336,96.9,11566,
+terminal-bench/build-pmars,build-pmars__nsGrEcM,1.0,,0,90.07,64.46,20,279309,265472,95.05,3611,
+terminal-bench/build-pov-ray,build-pov-ray__CBkRHYZ,1.0,,1,114.37,72.31,25,495626,475392,95.92,4568,Stopped before another foreground command requesting 300s after 3 recent command failures. Review the completed steps and send a follow-up if you want to contin
+terminal-bench/caffe-cifar-10,caffe-cifar-10__EqAiwFN,0.0,,1,230.72,199.34,25,409153,396544,96.92,6596,Stopped before another foreground command requesting 600s after 4 recent command failures. Review the completed steps and send a follow-up if you want to contin
+terminal-bench/cancel-async-tasks,cancel-async-tasks__S3MWkuU,0.0,,0,113.95,75.14,6,84734,82176,96.98,7189,
+terminal-bench/chess-best-move,chess-best-move__czVTyi4,0.0,,0,437.1,407.63,53,1236886,1172480,94.79,37504,
+terminal-bench/circuit-fibsqrt,circuit-fibsqrt__4N94gn6,1.0,,0,366.81,339.95,10,352209,344320,97.76,30957,
+terminal-bench/cobol-modernization,cobol-modernization__CbXk5FA,1.0,,1,803.27,778.72,39,1533579,1092864,71.26,55357,LLM returned empty response after 4 retries: empty response (no content or tool_calls)
+terminal-bench/code-from-image,code-from-image__cpN54KU,0.0,AgentTimeoutError,137,1227.88,1200.17,38,1021354,929792,91.04,78076,
+terminal-bench/compile-compcert,compile-compcert__ZxqEqvE,1.0,,0,1541.32,1474.08,52,1211376,1111552,91.76,15888,
+terminal-bench/configure-git-webserver,configure-git-webserver__65GRbgf,0.0,,0,91.0,56.61,3,34929,33536,96.01,5107,
+terminal-bench/constraints-scheduling,constraints-scheduling__bUreLB4,1.0,,0,53.81,21.98,3,33208,29952,90.2,1734,
+terminal-bench/count-dataset-tokens,count-dataset-tokens__G454Umc,0.0,AgentTimeoutError,137,923.49,900.09,49,2106237,1279488,60.75,45849,
+terminal-bench/crack-7z-hash,crack-7z-hash__HoHvEAG,1.0,,0,153.65,120.59,18,242623,233728,96.33,2406,
+terminal-bench/custom-memory-heap-crash,custom-memory-heap-crash__UXHD9ub,1.0,,0,679.39,605.05,30,903005,509184,56.39,19501,
+terminal-bench/db-wal-recovery,db-wal-recovery__azAB5AF,1.0,,0,78.9,49.72,7,75963,71936,94.7,1895,
+terminal-bench/distribution-search,distribution-search__wS3DDG8,1.0,,0,108.38,84.87,5,77988,75776,97.16,8656,
+terminal-bench/dna-assembly,dna-assembly__GPBd4uy,0.0,,0,378.86,344.27,21,749674,728064,97.12,37035,
+terminal-bench/dna-insert,dna-insert__LfSwMLM,0.0,,0,123.76,91.11,18,247968,239616,96.63,7102,
+terminal-bench/extract-elf,extract-elf__FTP9j53,1.0,,0,202.96,174.3,27,737973,712448,96.54,16437,
+terminal-bench/extract-moves-from-video,extract-moves-from-video__gjRALXK,0.0,AgentTimeoutError,137,1836.27,1800.15,26,535034,282880,52.87,7807,
+terminal-bench/feal-differential-cryptanalysis,feal-differential-cryptanalysis__CLSmXM4,1.0,,0,239.37,193.55,10,246457,229120,92.97,20608,
+terminal-bench/feal-linear-cryptanalysis,feal-linear-cryptanalysis__v4C7Xge,1.0,,0,477.01,455.31,14,712757,676352,94.89,50252,
+terminal-bench/filter-js-from-html,filter-js-from-html__uKjcgw9,0.0,,0,973.06,785.35,39,1435451,1054208,73.44,71085,
+terminal-bench/financial-document-processor,financial-document-processor__RSgpDyg,1.0,,0,102.15,71.72,12,164707,153856,93.41,4173,
+terminal-bench/fix-code-vulnerability,fix-code-vulnerability__zpHee24,1.0,,0,54.77,30.38,10,133947,126208,94.22,2138,
+terminal-bench/fix-git,fix-git__oahqjwF,1.0,,0,52.94,29.63,9,104896,97792,93.23,2178,
+terminal-bench/fix-ocaml-gc,fix-ocaml-gc__gemiNHQ,1.0,,0,1881.04,1459.52,38,1796158,772352,43.0,28695,
+terminal-bench/gcode-to-text,gcode-to-text__Frx4wnZ,0.0,,1,77.47,52.14,13,160867,153344,95.32,3538,Stopped after 5 unsuccessful foreground command rounds in the last 12 rounds. Review the completed steps and send a follow-up if you want to continue. Last comm
+terminal-bench/git-leak-recovery,git-leak-recovery__Gmz83P9,1.0,,0,108.92,67.97,8,87725,83200,94.84,2320,
+terminal-bench/git-multibranch,git-multibranch__kYc93uJ,1.0,,0,253.37,133.64,15,181456,175360,96.64,4939,
+terminal-bench/gpt2-codegolf,gpt2-codegolf__ozpBUCD,0.0,AgentTimeoutError,137,933.18,900.14,19,653500,585472,89.59,79254,
+terminal-bench/headless-terminal,headless-terminal__Btm28px,1.0,,0,84.93,42.35,9,97689,92416,94.6,3830,
+terminal-bench/hf-model-inference,hf-model-inference__xWRtDQm,1.0,,0,78.63,51.32,10,106616,101888,95.57,2840,
+terminal-bench/install-windows-3.11,install-windows-3.11__fHckBEy,0.0,,1,1310.3,1247.34,51,2003053,1140992,56.96,52412,"oasp/DeepSeek-V4.1-Flash temporarily unavailable ({""error"":{""message"":""Invalid prompt length 79850 (max 79744)""}}) [lanes: API error (oasp/DeepSeek-V4.1-Flash, "
+terminal-bench/kv-store-grpc,kv-store-grpc__oa2ceG3,1.0,,0,83.0,61.76,8,83654,79872,95.48,1532,
+terminal-bench/large-scale-text-editing,large-scale-text-editing__WnydQEF,0.0,,0,135.71,85.41,11,128318,123904,96.56,4084,
+terminal-bench/largest-eigenval,largest-eigenval__Cna8RAU,0.0,,1,184.65,163.86,23,450609,432896,96.07,14994,Stopped after 5 unsuccessful foreground command rounds in the last 12 rounds. Review the completed steps and send a follow-up if you want to continue. Last comm
+terminal-bench/llm-inference-batching-scheduler,llm-inference-batching-scheduler__tjUSg2w,1.0,,0,1048.51,1024.55,26,1042663,411136,39.43,39073,
+terminal-bench/log-summary-date-ranges,log-summary-date-ranges__pLTiCje,1.0,,0,45.66,22.5,7,83267,77824,93.46,1698,
+terminal-bench/mailman,mailman__z4Xgkqv,1.0,,0,565.96,456.37,27,782791,598528,76.46,12068,
+terminal-bench/make-doom-for-mips,make-doom-for-mips__o4hsgh4,0.0,,1,602.42,541.37,32,1513730,1216256,80.35,24100,LLM returned empty response after 4 retries: empty response (no content or tool_calls)
+terminal-bench/make-mips-interpreter,make-mips-interpreter__7SrANKh,0.0,,1,874.74,817.83,47,2418227,2084096,86.18,60929,"oasp/DeepSeek-V4.1-Flash temporarily unavailable ({""error"":{""message"":""Invalid prompt length 79801 (max 79744)""}}) [lanes: API error (oasp/DeepSeek-V4.1-Flash, "
+terminal-bench/mcmc-sampling-stan,mcmc-sampling-stan__FaFFnd7,1.0,,0,1067.78,852.78,47,873002,777216,89.03,9815,
+terminal-bench/merge-diff-arc-agi-task,merge-diff-arc-agi-task__o3pWw2C,1.0,,0,123.13,93.24,15,205643,199168,96.85,4657,
+terminal-bench/model-extraction-relu-logits,model-extraction-relu-logits__zCUQ4jg,0.0,,0,145.94,95.75,11,153054,146944,96.01,7037,
+terminal-bench/modernize-scientific-stack,modernize-scientific-stack__9H3nrMb,1.0,,0,54.38,29.14,8,94406,89600,94.91,2596,
+terminal-bench/mteb-leaderboard,mteb-leaderboard__MdmrrbF,1.0,,0,466.49,443.65,67,2260304,2144768,94.89,32327,
+terminal-bench/mteb-retrieve,mteb-retrieve__LmMgBTX,0.0,,0,125.68,58.1,8,78553,75520,96.14,1448,
+terminal-bench/multi-source-data-merger,multi-source-data-merger__gc83UMo,1.0,,0,58.99,27.11,6,64116,60160,93.83,2600,
+terminal-bench/nginx-request-logging,nginx-request-logging__TYqzCTK,1.0,,0,62.91,34.36,10,104271,100096,96.0,1959,
+terminal-bench/openssl-selfsigned-cert,openssl-selfsigned-cert__mCwtNZn,1.0,,0,52.32,27.9,11,112460,107776,95.83,2381,
+terminal-bench/overfull-hbox,overfull-hbox__ixW8Hhw,1.0,,0,441.8,396.13,14,219392,207360,94.52,7004,
+terminal-bench/password-recovery,password-recovery__BWNPpU9,1.0,,0,220.12,162.92,30,779015,723456,92.87,12518,
+terminal-bench/path-tracing,path-tracing__Pjf4sgR,0.0,,1,1006.81,974.24,62,2437329,1807872,74.17,54276,"oasp/DeepSeek-V4.1-Flash temporarily unavailable ({""error"":{""message"":""Invalid prompt length 80880 (max 79744)""}}) [lanes: API error (oasp/DeepSeek-V4.1-Flash, "
+terminal-bench/path-tracing-reverse,path-tracing-reverse__84g92sD,0.0,,1,324.51,286.37,18,428457,373504,87.17,34512,"oasp/DeepSeek-V4.1-Flash temporarily unavailable ({""error"":{""message"":""Invalid prompt length 88935 (max 79744)""}}) [lanes: API error (oasp/DeepSeek-V4.1-Flash, "
+terminal-bench/polyglot-c-py,polyglot-c-py__2LYscXR,1.0,,1,579.27,550.1,24,739183,725504,98.15,44439,Stopped after 5 unsuccessful foreground command rounds in the last 12 rounds. Review the completed steps and send a follow-up if you want to continue. Last comm
+terminal-bench/polyglot-rust-c,polyglot-rust-c__xJ7vHmn,1.0,,0,695.79,662.96,21,759855,550912,72.5,38748,
+terminal-bench/portfolio-optimization,portfolio-optimization__56d7mmD,1.0,,0,146.33,82.61,8,111586,103936,93.14,4592,
+terminal-bench/protein-assembly,protein-assembly__mSYjcLi,0.0,,1,203.42,181.04,12,242951,228352,93.99,11117,Stopped after 4 recent command failures spanning the 120s interactive retry budget. Review the completed steps and send a follow-up if you want to continue. Las
+terminal-bench/prove-plus-comm,prove-plus-comm__fT9626P,1.0,,0,96.64,67.39,9,96738,90880,93.94,2440,
+terminal-bench/pypi-server,pypi-server__3hmZ8g5,1.0,,0,205.35,182.08,32,489073,474368,96.99,8777,
+terminal-bench/pytorch-model-cli,pytorch-model-cli__vekqc9t,0.0,,0,194.23,124.56,16,235984,224512,95.14,6933,
+terminal-bench/pytorch-model-recovery,pytorch-model-recovery__AdrtsB7,1.0,,0,133.24,56.07,10,124968,118016,94.44,4019,
+terminal-bench/query-optimize,query-optimize__Y75mo3m,0.0,,0,613.28,290.09,12,152899,147200,96.27,4489,
+terminal-bench/raman-fitting,raman-fitting__3WXuTJy,0.0,AgentTimeoutError,137,922.62,900.07,26,603110,591616,98.09,111160,
+terminal-bench/regex-chess,regex-chess__jjVcyV8,0.0,,1,2007.42,1980.01,9,325543,317952,97.67,111193,stream idle timeout after 42s — provider stalled
+terminal-bench/regex-log,regex-log__RUs6Erk,1.0,,0,830.84,800.63,12,400334,385280,96.24,97380,
+terminal-bench/reshard-c4-data,reshard-c4-data__udnMdEF,1.0,,0,258.33,166.74,17,383390,369920,96.49,14864,
+terminal-bench/rstan-to-pystan,rstan-to-pystan__Qg4Y8CT,1.0,,0,1065.52,1023.0,32,609094,526080,86.37,11598,
+terminal-bench/sam-cell-seg,sam-cell-seg__wUZuYSR,0.0,,1,117.13,61.46,8,92366,86784,93.96,1719,Stopped before another foreground command requesting 320s after 3 recent command failures. Review the completed steps and send a follow-up if you want to contin
+terminal-bench/sanitize-git-repo,sanitize-git-repo__5tESVsc,1.0,,0,140.48,108.7,17,519487,489472,94.22,9813,
+terminal-bench/schemelike-metacircular-eval,schemelike-metacircular-eval__8cGy2aA,0.0,,1,1005.82,965.83,9,276674,181760,65.69,86866,"oasp/DeepSeek-V4.1-Flash temporarily unavailable ({""error"":{""message"":""Invalid prompt length 84896 (max 79744)""}}) [lanes: API error (oasp/DeepSeek-V4.1-Flash, "
+terminal-bench/sparql-university,sparql-university__Br3jvRR,1.0,,0,133.79,92.59,17,285480,275456,96.49,6076,
+terminal-bench/sqlite-db-truncate,sqlite-db-truncate__xUYK9mB,0.0,AgentTimeoutError,137,938.24,900.09,6,84606,71424,84.42,12533,
+terminal-bench/sqlite-with-gcov,sqlite-with-gcov__hJCEDe2,1.0,,0,163.54,130.42,14,157693,148224,94.0,2310,
+terminal-bench/torch-pipeline-parallelism,torch-pipeline-parallelism__e3wDcos,0.0,AgentTimeoutError,137,980.92,900.14,44,1806892,1185024,65.58,42703,
+terminal-bench/torch-tensor-parallelism,torch-tensor-parallelism__YToehyx,1.0,,0,571.85,474.01,8,184875,120832,65.36,27724,
+terminal-bench/train-fasttext,train-fasttext__68URNKA,0.0,,1,3304.43,2697.5,25,336930,277248,82.29,7903,Stopped after 3 recent command failures spanning the 120s interactive retry budget. Review the completed steps and send a follow-up if you want to continue. Las
+terminal-bench/tune-mjcf,tune-mjcf__Kkc2FcD,0.0,,1,172.07,137.61,14,192518,182272,94.68,7839,Stopped before another foreground command requesting 300s after 3 recent command failures. Review the completed steps and send a follow-up if you want to contin
+terminal-bench/video-processing,video-processing__r9BwMYr,0.0,,1,1648.66,1617.75,69,2411958,2203648,91.36,78348,LLM returned empty response after 4 retries: empty response (no content or tool_calls)
+terminal-bench/vulnerable-secret,vulnerable-secret__TsDk7se,1.0,,0,47.63,23.2,10,113538,105216,92.67,1281,
+terminal-bench/winning-avg-corewars,winning-avg-corewars__9UXmXWB,0.0,,1,1340.63,1310.1,26,1254183,830208,66.2,92843,Model output was truncated (max_tokens); the response is incomplete
+terminal-bench/write-compressor,write-compressor__erb4hVq,0.0,AgentTimeoutError,137,933.77,900.14,12,508759,293376,57.67,45745,
