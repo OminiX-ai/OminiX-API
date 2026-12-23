@@ -88,6 +88,126 @@ pub fn class_default_preemptible(class: &str) -> bool {
     )
 }
 
+/// Server-side Layer-1 default OASP workload class derived from `ModelCatalogEntry`
+/// (`qos_reserved`, `LatencyClass`, `ModelModality`) and request modality string.
+/// Applied ONLY when neither the client (`params.schedule`) nor the task's `group`
+/// explicitly specified a `class`/`priority`.
+pub fn default_class_for_modality_and_catalog(
+    modality: &str,
+    catalog_entry: Option<&crate::backend::ModelCatalogEntry>,
+) -> (&'static str, &'static str) {
+    if let Some(entry) = catalog_entry {
+        if entry.qos_reserved || entry.latency_class == crate::backend::LatencyClass::Realtime {
+            return ("interactive", "model_catalog");
+        }
+        match entry.modality {
+            crate::backend::ModelModality::Asr
+            | crate::backend::ModelModality::Tts
+            | crate::backend::ModelModality::RealtimeH3 => {
+                return ("interactive", "model_catalog");
+            }
+            crate::backend::ModelModality::Ocr => return ("control", "model_catalog"),
+            crate::backend::ModelModality::ImageGen | crate::backend::ModelModality::Embed => {
+                return ("batch", "model_catalog");
+            }
+            _ => {}
+        }
+        if entry.latency_class == crate::backend::LatencyClass::Batch {
+            return ("batch", "model_catalog");
+        }
+    }
+    match modality.trim().to_ascii_lowercase().as_str() {
+        "asr" | "tts" | "realtime_h3" | "realtime_voice" => ("interactive", "modality_default"),
+        "ocr" => ("control", "modality_default"),
+        "image" | "image_gen" | "embed" | "embedding" => ("batch", "modality_default"),
+        _ => ("agent", "modality_default"),
+    }
+}
+
+/// Resolved 3-layer OASP effective schedule:
+/// Layer 1 (Server ModelCatalog / Modality baseline)
+///   <- overridden by Layer 2 (Group default / Client explicit intent)
+///   <- clamped by Layer 3 (Principal authority cap).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedSchedule {
+    pub class: String,
+    pub priority: u8,
+    pub preemptible: bool,
+    pub clamped: bool,
+    pub source: &'static str,
+}
+
+pub fn resolve_oasp_schedule(
+    client_sched: Option<&Value>,
+    group_sched: Option<&Value>,
+    modality: &str,
+    catalog_entry: Option<&crate::backend::ModelCatalogEntry>,
+    principal: &PrincipalContext,
+) -> ResolvedSchedule {
+    let client_has_class = client_sched
+        .and_then(|v| v.get("class"))
+        .and_then(Value::as_str)
+        .is_some();
+    let client_has_prio = client_sched
+        .and_then(|v| v.get("priority"))
+        .and_then(Value::as_u64)
+        .is_some();
+    let group_has_class = group_sched
+        .and_then(|v| v.get("class"))
+        .and_then(Value::as_str)
+        .is_some();
+    let group_has_prio = group_sched
+        .and_then(|v| v.get("priority"))
+        .and_then(Value::as_u64)
+        .is_some();
+
+    let (sched_val, base_source) = if client_has_class || client_has_prio {
+        (client_sched, "client")
+    } else if group_has_class || group_has_prio {
+        (group_sched, "group_default")
+    } else {
+        (client_sched.or(group_sched), "server_default")
+    };
+
+    let (default_cls, default_src) = default_class_for_modality_and_catalog(modality, catalog_entry);
+    let source = if base_source == "server_default" {
+        default_src
+    } else {
+        base_source
+    };
+
+    let req_prio_explicit = sched_val
+        .and_then(|v| v.get("priority"))
+        .and_then(Value::as_u64)
+        .map(|p| p.min(255) as u8);
+    let req_class = sched_val
+        .and_then(|v| v.get("class"))
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            if let Some(p) = req_prio_explicit {
+                class_for_priority(p)
+            } else {
+                default_cls
+            }
+        });
+    let req_priority = req_prio_explicit.unwrap_or_else(|| class_default_priority(req_class));
+
+    let (class, priority, clamped) = principal.clamp_schedule(req_class, req_priority);
+    let preemptible = client_sched
+        .or(group_sched)
+        .and_then(|v| v.get("preemptible"))
+        .and_then(Value::as_bool)
+        .unwrap_or_else(|| class_default_preemptible(&class));
+
+    ResolvedSchedule {
+        class,
+        priority,
+        preemptible,
+        clamped,
+        source,
+    }
+}
+
 /// Parse an OASP [`GroupPolicy`] from a JSON parameter (`"all" | "race" | {"quorum": k}`).
 pub fn parse_group_policy(v: Option<&Value>) -> Result<GroupPolicy, String> {
     match v {
@@ -332,4 +452,51 @@ pub fn validate_output_constraint(v: &Value) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod schedule_resolution_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_three_layer_oasp_priority_for_asr_tts_ocr_and_overrides() {
+        let admin = PrincipalContext::local_default();
+        let limited = PrincipalContext::for_principal("bench-tenant", false, 140);
+
+        // 1. ASR & TTS without client hint automatically promote to interactive (220, non-preemptible)
+        let asr = resolve_oasp_schedule(None, None, "asr", None, &admin);
+        assert_eq!(asr.class, "interactive");
+        assert_eq!(asr.priority, 220);
+        assert!(!asr.preemptible);
+        assert!(!asr.clamped);
+        assert_eq!(asr.source, "modality_default");
+
+        let tts = resolve_oasp_schedule(None, None, "tts", None, &admin);
+        assert_eq!(tts.class, "interactive");
+        assert_eq!(tts.priority, 220);
+
+        // 2. OCR defaults to control (190); LLM defaults to agent (140)
+        let ocr = resolve_oasp_schedule(None, None, "ocr", None, &admin);
+        assert_eq!(ocr.class, "control");
+        assert_eq!(ocr.priority, 190);
+
+        let llm = resolve_oasp_schedule(None, None, "llm", None, &admin);
+        assert_eq!(llm.class, "agent");
+        assert_eq!(llm.priority, 140);
+
+        // 3. Offline ASR client can explicitly downgrade itself to batch (80, preemptible)
+        let offline_asr = resolve_oasp_schedule(Some(&json!({"class": "batch"})), None, "asr", None, &admin);
+        assert_eq!(offline_asr.class, "batch");
+        assert_eq!(offline_asr.priority, 80);
+        assert!(offline_asr.preemptible);
+        assert_eq!(offline_asr.source, "client");
+
+        // 4. Limited principal requesting interactive (220) is clamped to max_priority (140)
+        let clamped = resolve_oasp_schedule(Some(&json!({"class": "interactive"})), None, "llm", None, &limited);
+        assert_eq!(clamped.class, "agent");
+        assert_eq!(clamped.priority, 140);
+        assert!(clamped.clamped);
+        assert_eq!(clamped.source, "client");
+    }
 }

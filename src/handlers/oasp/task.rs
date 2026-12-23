@@ -456,25 +456,24 @@ pub(super) async fn handle_task_submit(
         .or_else(|| ctx_rec.as_ref().map(|c| c.model.clone()))
         .unwrap_or_else(|| "default".to_string());
 
-    let sched_val = params
-        .get("schedule")
+    let client_sched_opt = params.get("schedule");
+    let catalog_entry = state.model_catalog.get(&model).await;
+    let resolved_sched = super::types::resolve_oasp_schedule(
+        client_sched_opt,
+        group_default_sched.as_ref(),
+        &modality,
+        catalog_entry.as_ref(),
+        &principal,
+    );
+    let sched_val = client_sched_opt
         .cloned()
         .or(group_default_sched)
         .unwrap_or_else(|| json!({}));
-    let req_class = sched_val
-        .get("class")
-        .and_then(Value::as_str)
-        .unwrap_or("agent");
-    let req_priority = sched_val
-        .get("priority")
-        .and_then(Value::as_u64)
-        .map(|p| p.min(255) as u8)
-        .unwrap_or_else(|| class_default_priority(req_class));
-    let (class, priority, clamped) = principal.clamp_schedule(req_class, req_priority);
-    let preemptible = sched_val
-        .get("preemptible")
-        .and_then(Value::as_bool)
-        .unwrap_or_else(|| class_default_preemptible(&class));
+    let class = resolved_sched.class;
+    let priority = resolved_sched.priority;
+    let clamped = resolved_sched.clamped;
+    let preemptible = resolved_sched.preemptible;
+    let sched_source = resolved_sched.source;
 
     let replica_id = if modality == "asr" || modality == "tts" {
         "mlx-local-0"
@@ -536,6 +535,7 @@ pub(super) async fn handle_task_submit(
         obj.insert("priority".to_string(), json!(priority));
         obj.insert("preemptible".to_string(), json!(preemptible));
         obj.insert("task_id".to_string(), json!(task_id));
+        obj.insert("source".to_string(), json!(sched_source));
     }
     body["x_ominix_schedule"] = engine_sched;
 
@@ -597,6 +597,7 @@ pub(super) async fn handle_task_submit(
             "priority": priority,
             "preemptible": preemptible,
             "clamped": clamped,
+            "source": sched_source,
         },
     });
     if let Some(ref k) = ikey {
@@ -697,6 +698,8 @@ pub(super) async fn handle_task_submit(
 
         // ADR 0005 multi-upstream cluster routing with lazy-load `task.queued` (`loading_model`)
         // and Mode A contention-deferral events.
+        let prefer_kdn_pair = st_exec.kdn_router.has_kdn_prefill_pair(&model_exec).await;
+        if !prefer_kdn_pair {
         if let Some(cluster) = st_exec.cluster.as_ref().cloned() {
             if cluster.routes_model(&model_exec).await {
                 let prefix_key =
@@ -821,6 +824,7 @@ pub(super) async fn handle_task_submit(
                 return;
             }
         }
+        }
 
         // Unified KdnRouter + `KdnPrefillOrchestrator` path (multi-upstream Ascend 910B / MLX / CUDA):
         // Uses `lmkdn::PrefillTransferPlan::decide` + `/v1/oasp/kv/{export,import}` consistently
@@ -841,7 +845,33 @@ pub(super) async fn handle_task_submit(
                 require_vision: modality_exec == "vlm",
                 link: live_link.clone(),
             };
-            match st_exec
+            // Emit periodic `task.kv_restoring` keepalive events every 10s while cross-node KDN
+            // prefill/transfer is in-flight so OASP streaming clients never hit idle stream timeouts.
+            let kdn_keepalive = if st_exec.kdn_router.has_kdn_prefill_pair(&model_exec).await {
+                let st_ka = st_exec.clone();
+                let tid_ka = tid_exec.clone();
+                let t0_ka = Instant::now();
+                Some(tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    loop {
+                        st_ka
+                            .oasp_runtime
+                            .emit_task_event(
+                                &tid_ka,
+                                json!({
+                                    "type": "task.kv_restoring",
+                                    "phase": "transferring",
+                                    "elapsed_ms": t0_ka.elapsed().as_millis() as u64,
+                                }),
+                            )
+                            .await;
+                        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    }
+                }))
+            } else {
+                None
+            };
+            let orch_res = st_exec
                 .kdn_router
                 .orchestrate_prefill_and_lease(crate::backend::KdnOrchestrationRequest {
                     route: route_req,
@@ -851,10 +881,13 @@ pub(super) async fn handle_task_submit(
                     prompt_token_ids: None,
                     explicit_chunk_ids: None,
                     link: live_link,
-                    prefill_http_body: None,
+                    prefill_http_body: serde_json::to_vec(&body).ok(),
                 })
-                .await
-            {
+                .await;
+            if let Some(ka) = kdn_keepalive {
+                ka.abort();
+            }
+            match orch_res {
                 Ok(orch_out) if orch_out.decode_lease.capabilities.supports_responses_api => {
                     let lease = orch_out.decode_lease;
                     if !orch_out.used_fallback && orch_out.origin_replica_id.is_some() {

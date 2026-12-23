@@ -43,10 +43,24 @@ pub struct KdnLinkTelemetry {
 
 impl Default for KdnLinkTelemetry {
     fn default() -> Self {
+        let min_cold = std::env::var("OMINIX_KDN_MIN_OFFLOAD_TOKENS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(8_192);
+        let bw_mbps = std::env::var("OMINIX_KDN_LINK_MBPS")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| *v > 0.0 && v.is_finite())
+            .unwrap_or(9_400.0);
+        let rtt_ms = std::env::var("OMINIX_KDN_LINK_RTT_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| *v >= 0.0 && v.is_finite())
+            .unwrap_or(1.0);
         Self {
-            min_cold_tokens_for_offload: 8_192,
-            link_bandwidth_mbps: 9_400.0, // 10GbE LAN default (ElideSwaTailLossless)
-            link_rtt_ms: 1.0,
+            min_cold_tokens_for_offload: min_cold,
+            link_bandwidth_mbps: bw_mbps,
+            link_rtt_ms: rtt_ms,
             edge_prefill_tok_per_s: 800.0,
             origin_prefill_tok_per_s: 6_041.0,
         }
@@ -57,10 +71,16 @@ impl KdnLinkTelemetry {
     /// Construct link telemetry from a live [`InterNodeLink`] reported by the cluster topology registry.
     pub fn from_inter_node_link(link: &InterNodeLink) -> Self {
         let mut base = Self::default();
-        if link.bandwidth_gbps > 0.0 && link.bandwidth_gbps.is_finite() {
+        if std::env::var("OMINIX_KDN_LINK_MBPS").is_err()
+            && link.bandwidth_gbps > 0.0
+            && link.bandwidth_gbps.is_finite()
+        {
             base.link_bandwidth_mbps = link.bandwidth_gbps * 1_000.0;
         }
-        if link.rtt_ms >= 0.0 && link.rtt_ms.is_finite() {
+        if std::env::var("OMINIX_KDN_LINK_RTT_MS").is_err()
+            && link.rtt_ms >= 0.0
+            && link.rtt_ms.is_finite()
+        {
             base.link_rtt_ms = link.rtt_ms;
         }
         base
@@ -273,6 +293,20 @@ pub struct KdnPrefillOrchestrator {
     transport: Arc<TcpKvTransport>,
     local_store: std::sync::RwLock<Option<Arc<TieredKvStore>>>,
     metrics: Arc<AtomicKdnMetrics>,
+    in_flight_exports: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+struct InFlightGuard {
+    set: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    key: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.set.lock() {
+            g.remove(&self.key);
+        }
+    }
 }
 
 impl Default for KdnPrefillOrchestrator {
@@ -291,6 +325,7 @@ impl KdnPrefillOrchestrator {
             transport: Arc::new(TcpKvTransport::new(cfg)),
             local_store: std::sync::RwLock::new(None),
             metrics: Arc::new(AtomicKdnMetrics::default()),
+            in_flight_exports: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
         }
     }
 
@@ -372,9 +407,55 @@ impl KdnPrefillOrchestrator {
     pub async fn orchestrate_prefill_to_edge(
         &self,
         router: &KdnRouter,
-        req: KdnOrchestrationRequest,
+        mut req: KdnOrchestrationRequest,
     ) -> Result<KdnOrchestrationOutcome, super::traits::BackendError> {
         let link = req.link.clone().unwrap_or_default();
+        let mut exact_stable: Option<usize> = None;
+        let mut tokenize_ms: u128 = 0;
+
+        // When a real OriginPrefill + EdgeDecode pair is active and raw request JSON is available,
+        // query Edge `/v1/oasp/tokenize` (< 2 ms) to get 100% token-exact IDs and live Edge L1/L1.5/L2
+        // cached prefix length before deciding whether to offload cold prefill to Origin.
+        if req.prompt_token_ids.is_none()
+            && req.prefill_http_body.is_some()
+            && router.has_kdn_prefill_pair(&req.route.model_id).await
+        {
+            if let Ok(edge_probe_lease) = router.select_edge_decode_lease(&req.route).await {
+                if let Some(ref raw) = req.prefill_http_body {
+                    if let Ok(body_json) = serde_json::from_slice::<serde_json::Value>(raw) {
+                        let t_tok = std::time::Instant::now();
+                        if let Ok(tok_val) = edge_probe_lease.backend.oasp_tokenize(body_json).await {
+                            tokenize_ms = t_tok.elapsed().as_millis();
+                            if tok_val.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                                if let Some(arr) = tok_val.get("prompt_tokens").and_then(|v| v.as_array()) {
+                                    let toks: Vec<i32> = arr
+                                        .iter()
+                                        .filter_map(|x| x.as_i64().map(|n| n as i32))
+                                        .collect();
+                                    if !toks.is_empty() {
+                                        let cached = tok_val
+                                            .get("cached_tokens")
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or(0) as usize;
+                                        let stable = tok_val
+                                            .get("stable")
+                                            .and_then(|v| v.as_u64())
+                                            .map(|v| v as usize)
+                                            .unwrap_or_else(|| toks.len().saturating_sub(1));
+                                        req.total_prompt_tokens = toks.len();
+                                        req.cached_edge_tokens = cached;
+                                        req.prompt_token_ids = Some(toks);
+                                        exact_stable = Some(stable);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                drop(edge_probe_lease);
+            }
+        }
+
         let (_profile, decision) = self.evaluate_plan(
             &req.route.model_id,
             None,
@@ -388,7 +469,17 @@ impl KdnPrefillOrchestrator {
                 self.metrics
                     .prefill_local_edge_decisions_total
                     .fetch_add(1, Ordering::Relaxed);
-                let lease = router.select_and_lease(&req.route).await?;
+                if req.cached_edge_tokens > 0 {
+                    self.metrics.l1_hits_total.fetch_add(1, Ordering::Relaxed);
+                }
+                let lease = if router.has_kdn_prefill_pair(&req.route.model_id).await {
+                    match router.select_edge_decode_lease(&req.route).await {
+                        Ok(l) => l,
+                        Err(_) => router.select_and_lease(&req.route).await?,
+                    }
+                } else {
+                    router.select_and_lease(&req.route).await?
+                };
                 return Ok(KdnOrchestrationOutcome {
                     decision,
                     decode_lease: lease,
@@ -527,7 +618,7 @@ impl KdnPrefillOrchestrator {
                 let origin_has_tcp = origin_lease.capabilities.kdn_tcp_addr.is_some();
                 let edge_has_tcp = edge_lease.capabilities.kdn_tcp_addr.is_some();
 
-                if edge_has_tcp && !chunk_ids.is_empty() {
+                if edge_has_tcp && (origin_has_tcp || self.tiered_store().is_some()) && !chunk_ids.is_empty() {
                     let transport = Arc::clone(&self.transport);
                     let local_store = self.tiered_store();
                     let metrics = Arc::clone(&self.metrics);
@@ -668,43 +759,186 @@ impl KdnPrefillOrchestrator {
                         || req.prompt_token_ids.is_some()
                         || !chunk_ids.is_empty())
                 {
+                    // Align warm/export prefix to exact 256-token full APC blocks strictly <= stable
+                    // so Edge `InstallSession` + `plan_kdn_swa_replay_hit` is guaranteed to hit.
+                    let aligned_prompt_tokens: Option<Vec<i32>> = req.prompt_token_ids.as_ref().and_then(|toks| {
+                        let cap = exact_stable
+                            .unwrap_or_else(|| toks.len().saturating_sub(1))
+                            .min(toks.len().saturating_sub(1));
+                        let aligned = (cap / 256) * 256;
+                        if aligned >= 512 {
+                            Some(toks[..aligned].to_vec())
+                        } else {
+                            None
+                        }
+                    });
+
+                    // Non-incremental HTTP guard: when Edge already holds >=50% of the prompt warm in L1
+                    // and TCP incremental `probe_missing` dedup is not active, re-shipping the entire prefix
+                    // over WAN HTTP would waste bandwidth compared to local Edge incremental prefill.
+                    let cold_tokens = req.total_prompt_tokens.saturating_sub(req.cached_edge_tokens);
+                    if !edge_has_tcp
+                        && req.cached_edge_tokens > 0
+                        && cold_tokens.saturating_mul(2) < req.total_prompt_tokens
+                    {
+                        tracing::info!(
+                            origin = %origin_rid,
+                            edge = %edge_lease.replica_id,
+                            total_prompt_tokens = req.total_prompt_tokens,
+                            cached_edge_tokens = req.cached_edge_tokens,
+                            cold_tokens,
+                            "Skipping full-prefix HTTP KDN re-export because Edge L1 already holds >50% warm prefix; using LocalEdge"
+                        );
+                        self.metrics
+                            .prefill_local_edge_decisions_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.metrics.l1_hits_total.fetch_add(1, Ordering::Relaxed);
+                        drop(origin_lease);
+                        return Ok(KdnOrchestrationOutcome {
+                            decision: PrefillOffloadDecision::LocalEdge {
+                                reason: format!(
+                                    "edge already warm ({}/{}) and HTTP export is non-incremental",
+                                    req.cached_edge_tokens, req.total_prompt_tokens
+                                ),
+                            },
+                            decode_lease: edge_lease,
+                            origin_replica_id: None,
+                            transfer_policy: None,
+                            swa_hint: None,
+                            push_report: None,
+                            imported_ctx_id: None,
+                            hydrated_blocks: 0,
+                            used_fallback: false,
+                            fallback_reason: None,
+                        });
+                    }
+
+                    // Single-flight guard: prevent client retries from piling up duplicate WAN exports
+                    // of the exact same prefix while the first export is still streaming.
+                    let sf_key = format!(
+                        "{}:{}",
+                        origin_rid,
+                        aligned_prompt_tokens.as_ref().map(|t| t.len()).unwrap_or(req.total_prompt_tokens)
+                    );
+                    let _sf_guard = {
+                        let mut g = self.in_flight_exports.lock().unwrap();
+                        if !g.insert(sf_key.clone()) {
+                            tracing::warn!(
+                                origin = %origin_rid,
+                                edge = %edge_lease.replica_id,
+                                key = %sf_key,
+                                "Duplicate KDN export already in-flight; falling back cleanly to EdgeDecode without WAN contention"
+                            );
+                            self.metrics
+                                .prefill_fallbacks_colocated_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            drop(g);
+                            drop(origin_lease);
+                            return Ok(KdnOrchestrationOutcome {
+                                decision,
+                                decode_lease: edge_lease,
+                                origin_replica_id: None,
+                                transfer_policy: Some(policy),
+                                swa_hint,
+                                push_report: None,
+                                imported_ctx_id: None,
+                                hydrated_blocks: 0,
+                                used_fallback: true,
+                                fallback_reason: Some("duplicate KDN export already in-flight".into()),
+                            });
+                        }
+                        InFlightGuard {
+                            set: Arc::clone(&self.in_flight_exports),
+                            key: sf_key,
+                        }
+                    };
+                    let effective_ctx_id = req.ctx_id.clone().unwrap_or_else(|| {
+                        format!("kdn_ctx_{}", uuid::Uuid::new_v4().simple())
+                    });
+
+                    // Step 1: Materialize cold KV blocks on OriginPrefill (Ascend 910B) via POST /v1/oasp/warm
+                    let t_warm = std::time::Instant::now();
+                    let mut warm_ms: u128 = 0;
+                    if let Some(ref warm_toks) = aligned_prompt_tokens {
+                        let warm_body = json!({
+                            "ctx_id": effective_ctx_id,
+                            "prompt_tokens": warm_toks,
+                            "pin_ttl_ms": 120_000u64,
+                        });
+                        match origin_lease.backend.oasp_warm(warm_body).await {
+                            Ok(wval) => {
+                                warm_ms = t_warm.elapsed().as_millis();
+                                tracing::info!(
+                                    origin = %origin_rid,
+                                    edge = %edge_lease.replica_id,
+                                    warm_tokens = warm_toks.len(),
+                                    cached_origin = wval.get("cached_tokens").and_then(|v| v.as_u64()).unwrap_or(0),
+                                    warm_ms,
+                                    "KDN OriginPrefill /v1/oasp/warm succeeded"
+                                );
+                            }
+                            Err(werr) if werr.status == 404 || werr.status == 501 => {
+                                tracing::debug!(
+                                    origin = %origin_rid,
+                                    status = werr.status,
+                                    "Origin does not implement /v1/oasp/warm; proceeding directly to /v1/oasp/kv/export"
+                                );
+                            }
+                            Err(werr) => {
+                                tracing::warn!(
+                                    origin = %origin_rid,
+                                    error = %werr,
+                                    "Origin /v1/oasp/warm failed; attempting /v1/oasp/kv/export anyway"
+                                );
+                            }
+                        }
+                    }
+
                     let chunk_ids_hex: Vec<String> =
                         chunk_ids.iter().map(ChunkId::to_hex).collect();
                     let mut export_body = json!({
+                        "ctx_id": effective_ctx_id,
                         "policy": transfer_policy_wire_str(policy),
                         "target_node_id": edge_node,
                         "return_base64": !edge_has_tcp,
                     });
-                    if let Some(ref cid) = req.ctx_id {
-                        export_body["ctx_id"] = json!(cid);
-                    }
-                    if let Some(ref toks) = req.prompt_token_ids {
+                    if let Some(ref toks) = aligned_prompt_tokens.as_ref().or(req.prompt_token_ids.as_ref()) {
                         export_body["prompt_tokens"] = json!(toks);
                     }
-                    if !chunk_ids_hex.is_empty() {
+                    if !chunk_ids_hex.is_empty() && aligned_prompt_tokens.is_none() {
                         export_body["chunk_ids"] = json!(chunk_ids_hex);
                     }
                     if let Some(ref target_tcp) = edge_lease.capabilities.kdn_tcp_addr {
                         export_body["target_tcp_addr"] = json!(target_tcp);
                     }
 
+                    let t_export = std::time::Instant::now();
                     match origin_lease.backend.kv_export(export_body).await {
                         Ok(export_val) if export_val.get("ok").and_then(|v| v.as_bool()) != Some(false) => {
+                            let export_ms = t_export.elapsed().as_millis();
+                            let t_import = std::time::Instant::now();
                             let mut import_body = json!({
+                                "ctx_id": effective_ctx_id,
                                 "pin_ttl_ms": 120_000u64,
                             });
-                            if let Some(ref cid) = req.ctx_id {
-                                import_body["ctx_id"] = json!(cid);
-                            }
-                            if let Some(ref toks) = req.prompt_token_ids {
+                            if let Some(ref toks) = aligned_prompt_tokens.as_ref().or(req.prompt_token_ids.as_ref()) {
                                 import_body["prompt_tokens"] = json!(toks);
+                            } else if let Some(toks_val) = export_val.get("prompt_tokens") {
+                                import_body["prompt_tokens"] = toks_val.clone();
                             }
                             let exported_chunks_arr = export_val
                                 .get("chunks")
                                 .and_then(|v| v.as_array())
                                 .cloned()
                                 .unwrap_or_default();
-                            if !exported_chunks_arr.is_empty() {
+                            let exported_chunk_ids_hex: Vec<String> = exported_chunks_arr
+                                .iter()
+                                .filter_map(|c| c.get("chunk_id").and_then(|v| v.as_str()).map(str::to_string))
+                                .collect();
+                            let has_inline_b64 = exported_chunks_arr
+                                .iter()
+                                .any(|c| c.get("frame_base64").and_then(|v| v.as_str()).is_some());
+                            if has_inline_b64 {
                                 import_body["chunks"] = serde_json::Value::Array(exported_chunks_arr);
                             }
                             if let Some(b64_arr) = export_val.get("chunks_base64") {
@@ -713,7 +947,9 @@ impl KdnPrefillOrchestrator {
                             if let Some(ref src_tcp) = origin_lease.capabilities.kdn_tcp_addr {
                                 import_body["source_tcp_addr"] = json!(src_tcp);
                             }
-                            if !chunk_ids_hex.is_empty() {
+                            if !exported_chunk_ids_hex.is_empty() {
+                                import_body["chunk_ids"] = json!(exported_chunk_ids_hex);
+                            } else if !chunk_ids_hex.is_empty() {
                                 import_body["chunk_ids"] = json!(chunk_ids_hex);
                             }
 
@@ -721,27 +957,32 @@ impl KdnPrefillOrchestrator {
                                 Ok(import_val)
                                     if import_val.get("ok").and_then(|v| v.as_bool()) != Some(false) =>
                                 {
-                                    let exported_chunks = export_val
-                                        .get("exported_chunks")
-                                        .and_then(|v| v.as_u64())
-                                        .or_else(|| {
-                                            import_val
-                                                .get("hydrated_chunks")
-                                                .and_then(|v| v.as_u64())
-                                        })
-                                        .unwrap_or(chunk_ids.len() as u64);
-                                    let dedup_chunks = import_val
-                                        .get("deduplicated_chunks")
+                                    let tcp_push_val = export_val.get("tcp_push");
+                                    let transport_kind = if tcp_push_val.is_some() {
+                                        "lmkdn_tcp_v1"
+                                    } else {
+                                        "http_base64"
+                                    };
+                                    let tcp_push_ms = tcp_push_val
+                                        .and_then(|t| t.get("elapsed_ms"))
                                         .and_then(|v| v.as_u64())
                                         .unwrap_or(0);
-                                    let wire_bytes = export_val
-                                        .get("wire_frame_bytes")
+                                    let exported_chunks = tcp_push_val
+                                        .and_then(|t| t.get("transferred_chunks"))
                                         .and_then(|v| v.as_u64())
-                                        .or_else(|| {
-                                            import_val
-                                                .get("wire_bytes_imported")
-                                                .and_then(|v| v.as_u64())
-                                        })
+                                        .or_else(|| export_val.get("exported_chunks").and_then(|v| v.as_u64()))
+                                        .or_else(|| import_val.get("hydrated_chunks").and_then(|v| v.as_u64()))
+                                        .unwrap_or(chunk_ids.len() as u64);
+                                    let dedup_chunks = tcp_push_val
+                                        .and_then(|t| t.get("deduplicated_chunks"))
+                                        .and_then(|v| v.as_u64())
+                                        .or_else(|| import_val.get("deduplicated_chunks").and_then(|v| v.as_u64()))
+                                        .unwrap_or(0);
+                                    let wire_bytes = tcp_push_val
+                                        .and_then(|t| t.get("total_wire_bytes"))
+                                        .and_then(|v| v.as_u64())
+                                        .or_else(|| export_val.get("wire_frame_bytes").and_then(|v| v.as_u64()))
+                                        .or_else(|| import_val.get("wire_bytes_imported").and_then(|v| v.as_u64()))
                                         .unwrap_or(0);
                                     let raw_bytes = export_val
                                         .get("raw_bf16_bytes")
@@ -762,6 +1003,27 @@ impl KdnPrefillOrchestrator {
                                         .and_then(|v| serde_json::from_value::<SwaRecomputeHint>(v.clone()).ok())
                                         .or(swa_hint);
 
+                                    let import_ms = t_import.elapsed().as_millis();
+                                    tracing::info!(
+                                        origin = %origin_rid,
+                                        edge = %edge_lease.replica_id,
+                                        transport = transport_kind,
+                                        policy = ?policy,
+                                        total_prompt_tokens = req.total_prompt_tokens,
+                                        cached_edge_tokens = req.cached_edge_tokens,
+                                        transferred_chunks = exported_chunks,
+                                        dedup_chunks,
+                                        hydrated_blocks,
+                                        raw_bytes,
+                                        wire_bytes,
+                                        compression_ratio = if wire_bytes > 0 { raw_bytes as f64 / wire_bytes as f64 } else { 1.0 },
+                                        tokenize_ms,
+                                        warm_ms,
+                                        tcp_push_ms,
+                                        export_ms,
+                                        import_ms,
+                                        "KDN OriginPrefill -> LMKDN001 -> EdgeDecode offload succeeded"
+                                    );
                                     self.metrics
                                         .prefill_offloads_succeeded_total
                                         .fetch_add(1, Ordering::Relaxed);

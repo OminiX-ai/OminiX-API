@@ -358,6 +358,30 @@ pub trait InferenceBackend: Send + Sync {
             ))
         })
     }
+
+    /// Pre-warm prefix KV cache on this backend without decoding (`POST /v1/oasp/warm`).
+    fn oasp_warm(&self, body: Value) -> BoxFuture<'_, Result<Value, BackendError>> {
+        let _ = body;
+        Box::pin(async {
+            Err(BackendError::new(
+                501,
+                "kdn_unsupported",
+                "backend does not support /v1/oasp/warm",
+            ))
+        })
+    }
+
+    /// Render + tokenize a request body using this backend's exact template and probe its live KV cache (`POST /v1/oasp/tokenize`).
+    fn oasp_tokenize(&self, body: Value) -> BoxFuture<'_, Result<Value, BackendError>> {
+        let _ = body;
+        Box::pin(async {
+            Err(BackendError::new(
+                501,
+                "kdn_unsupported",
+                "backend does not support /v1/oasp/tokenize",
+            ))
+        })
+    }
 }
 
 // ============================================================================
@@ -476,9 +500,12 @@ impl InferenceBackend for HttpOpenAiBackend {
     }
 
     fn supports_model(&self, model_id: &str) -> bool {
+        if self.wildcard_when_empty {
+            return true;
+        }
         let models = self.served_models();
         if models.is_empty() {
-            return self.wildcard_when_empty;
+            return false;
         }
         model_id.is_empty() || models.iter().any(|m| m == model_id)
     }
@@ -776,7 +803,7 @@ impl InferenceBackend for HttpOpenAiBackend {
                 .client
                 .post(&url)
                 .header(CONTENT_TYPE, "application/json")
-                .timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(180))
                 .json(&body);
             if let Some(ref tok) = self.token {
                 req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
@@ -810,7 +837,7 @@ impl InferenceBackend for HttpOpenAiBackend {
                 .client
                 .post(&url)
                 .header(CONTENT_TYPE, "application/json")
-                .timeout(Duration::from_secs(30))
+                .timeout(Duration::from_secs(180))
                 .json(&body);
             if let Some(ref tok) = self.token {
                 req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
@@ -831,6 +858,74 @@ impl InferenceBackend for HttpOpenAiBackend {
                 BackendError::new(
                     502,
                     "kdn_import_error",
+                    format!("invalid JSON from {url}: {e}"),
+                )
+            })
+        })
+    }
+
+    fn oasp_warm(&self, body: Value) -> BoxFuture<'_, Result<Value, BackendError>> {
+        Box::pin(async move {
+            let url = format!("{}/v1/oasp/warm", self.api_root);
+            let mut req = self
+                .client
+                .post(&url)
+                .header(CONTENT_TYPE, "application/json")
+                .timeout(Duration::from_secs(180))
+                .json(&body);
+            if let Some(ref tok) = self.token {
+                req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            let resp = req.send().await.map_err(|e| {
+                BackendError::new(502, "kdn_warm_error", format!("POST {url} failed: {e}"))
+            })?;
+            let status = resp.status().as_u16();
+            if !resp.status().is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(BackendError::new(
+                    status,
+                    "kdn_warm_error",
+                    format!("POST {url} returned HTTP {status}: {text}"),
+                ));
+            }
+            resp.json::<Value>().await.map_err(|e| {
+                BackendError::new(
+                    502,
+                    "kdn_warm_error",
+                    format!("invalid JSON from {url}: {e}"),
+                )
+            })
+        })
+    }
+
+    fn oasp_tokenize(&self, body: Value) -> BoxFuture<'_, Result<Value, BackendError>> {
+        Box::pin(async move {
+            let url = format!("{}/v1/oasp/tokenize", self.api_root);
+            let mut req = self
+                .client
+                .post(&url)
+                .header(CONTENT_TYPE, "application/json")
+                .timeout(Duration::from_secs(30))
+                .json(&body);
+            if let Some(ref tok) = self.token {
+                req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            let resp = req.send().await.map_err(|e| {
+                BackendError::new(502, "kdn_tokenize_error", format!("POST {url} failed: {e}"))
+            })?;
+            let status = resp.status().as_u16();
+            if !resp.status().is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(BackendError::new(
+                    status,
+                    "kdn_tokenize_error",
+                    format!("POST {url} returned HTTP {status}: {text}"),
+                ));
+            }
+            resp.json::<Value>().await.map_err(|e| {
+                BackendError::new(
+                    502,
+                    "kdn_tokenize_error",
                     format!("invalid JSON from {url}: {e}"),
                 )
             })

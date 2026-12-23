@@ -682,6 +682,7 @@ async fn try_acquire_cluster_for_responses(
         .sglang_router
         .as_ref()
         .is_some_and(|r| r.routes_model(model))
+        || state.kdn_router.has_kdn_prefill_pair(model).await
     {
         return None;
     }
@@ -861,7 +862,7 @@ pub async fn responses_create(
                     prompt_token_ids: None,
                     explicit_chunk_ids: None,
                     link: live_link,
-                    prefill_http_body: None,
+                    prefill_http_body: serde_json::to_vec(&body).ok(),
                 })
                 .await
             {

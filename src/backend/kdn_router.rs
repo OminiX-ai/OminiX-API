@@ -715,6 +715,25 @@ impl KdnRouter {
             .any(|r| r.backend.supports_model(model_id))
     }
 
+    /// True when both a healthy `OriginPrefill` and a healthy `EdgeDecode` replica
+    /// can serve `model_id` (real disaggregated KDN Prefill-as-a-Service mode).
+    pub async fn has_kdn_prefill_pair(&self, model_id: &str) -> bool {
+        let inner = self.inner.read().await;
+        let has_origin = inner.replicas.values().any(|r| {
+            r.healthy
+                && !r.draining
+                && r.discovered_caps.role == BackendRole::OriginPrefill
+                && r.backend.supports_model(model_id)
+        });
+        let has_edge = inner.replicas.values().any(|r| {
+            r.healthy
+                && !r.draining
+                && r.discovered_caps.role == BackendRole::EdgeDecode
+                && r.backend.supports_model(model_id)
+        });
+        has_origin && has_edge
+    }
+
     /// Probe `/health`, `/v1/models`, and `/v1/oasp/kv/directory` across all registered
     /// backends in parallel, auto-excluding unhealthy replicas and updating `ModelCatalog`.
     pub async fn refresh_all_health_and_kv(&self, catalog: Option<&ModelCatalog>) {
@@ -773,7 +792,13 @@ impl KdnRouter {
                                 self.prefill.register_peer(&rec.node_id, sock);
                             }
                         }
+                        let prev_role = rec.discovered_caps.role;
                         rec.discovered_caps = caps.clone();
+                        if rec.discovered_caps.role == BackendRole::Colocated
+                            && prev_role != BackendRole::Colocated
+                        {
+                            rec.discovered_caps.role = prev_role;
+                        }
                     }
                     if let Some(ref mid) = health.discovered_model {
                         rec.discovered_model = Some(mid.clone());
