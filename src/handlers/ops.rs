@@ -43,6 +43,8 @@ pub async fn ops_version(depot: &mut Depot, res: &mut Response) -> Result<(), St
         "cluster_epoch": state.topology_registry.current_epoch(),
         "ops_loop": {
             "runtime": "octos",
+            "octos_bin": state.ops.config.octos_bin,
+            "octos_api_type": state.ops.config.octos_api_type,
             "enabled": state.ops.config.enabled,
             "primary_model": state.ops.config.primary_model,
             "escalation_model": state.ops.config.escalation_model,
@@ -51,7 +53,8 @@ pub async fn ops_version(depot: &mut Depot, res: &mut Response) -> Result<(), St
         },
         "streams": [
             "/v1/ops/topology/stream",
-            "/v1/ops/telemetry/stream"
+            "/v1/ops/telemetry/stream",
+            "/v1/ops/incidents/stream"
         ],
         "endpoints": [
             "/metrics",
@@ -66,6 +69,7 @@ pub async fn ops_version(depot: &mut Depot, res: &mut Response) -> Result<(), St
             "/v1/ops/audit",
             "/v1/ops/tools",
             "/v1/ops/tools/execute",
+            "/v1/ops/mcp",
             "/v1/ops/agent/diagnose",
             "/v1/ops/agent/chat"
         ]
@@ -516,6 +520,110 @@ pub async fn ops_agent_chat(
     Ok(())
 }
 
+/// POST /v1/ops/mcp — MCP JSON-RPC 2.0 HTTP Tool Bridge so `octos` sessions and external
+/// agents can discover (`tools/list`) and invoke (`tools/call`) Tier 0/1/2 Ops tools under guardrails.
+#[handler]
+pub async fn ops_mcp_bridge(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<(), StatusError> {
+    let state = get_state(depot)?;
+    let body: Value = req.parse_json().await.map_err(|_| StatusError::bad_request())?;
+    let id = body.get("id").cloned().unwrap_or(Value::Null);
+    let method = body
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    let reply = match method {
+        "initialize" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "serverInfo": {
+                    "name": "ominix-ops-mcp",
+                    "version": crate::version::full_version()
+                },
+                "capabilities": {
+                    "tools": {"listChanged": false}
+                }
+            }
+        }),
+        "tools/list" => {
+            let tools: Vec<Value> = list_ops_tools()
+                .into_iter()
+                .map(|t| {
+                    json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "inputSchema": t.parameters_schema,
+                        "annotations": {
+                            "tier": t.tier.as_str(),
+                            "readOnlyHint": t.tier == crate::ops::OpsToolTier::Tier0ReadOnly,
+                            "destructiveHint": t.tier == crate::ops::OpsToolTier::Tier2ApprovalRequired
+                        }
+                    })
+                })
+                .collect();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tools }
+            })
+        }
+        "tools/call" => {
+            let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+            let tool_name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let arguments = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let dry_run = arguments
+                .get("dry_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let tool_res = execute_ops_tool(
+                state,
+                OpsToolCallRequest {
+                    tool: tool_name,
+                    args: arguments,
+                    dry_run,
+                    actor: Some("octos-mcp".into()),
+                    approved_bypass: false,
+                },
+            )
+            .await;
+            let text_payload = serde_json::to_string(&tool_res).unwrap_or_default();
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "isError": !tool_res.ok,
+                    "content": [{"type": "text", "text": text_payload}],
+                    "structuredContent": tool_res
+                }
+            })
+        }
+        other => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("MCP method not found: '{other}'")
+            }
+        }),
+    };
+
+    res.render(Json(reply));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
@@ -656,7 +764,10 @@ mod tests {
             model_catalog: Arc::new(ModelCatalog::new()),
             kdn_router: kdn,
             topology_registry: topo,
-            ops: Arc::new(OpsEngine::new(OpsLoopConfig::default())),
+            ops: Arc::new(OpsEngine::new(OpsLoopConfig {
+                octos_bin: None, // Exercise direct KdnRouter HTTP failover path in this test
+                ..OpsLoopConfig::default()
+            })),
         };
 
         let api_port = std::net::TcpListener::bind("127.0.0.1:0")

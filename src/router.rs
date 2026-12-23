@@ -242,6 +242,7 @@ pub fn build_router(state: AppState) -> Router {
                                 .push(Router::new().get(handlers::ops::ops_tools_list))
                                 .push(Router::with_path("execute").post(handlers::ops::ops_tools_execute)),
                         )
+                        .push(Router::with_path("mcp").post(handlers::ops::ops_mcp_bridge))
                         .push(
                             Router::with_path("agent")
                                 .push(Router::with_path("diagnose").post(handlers::ops::ops_agent_diagnose))
