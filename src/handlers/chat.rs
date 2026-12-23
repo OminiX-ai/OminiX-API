@@ -13,6 +13,45 @@ use super::helpers::{get_state, send_and_wait};
 /// Timeout for LLM chat completions (can be long for large responses)
 const CHAT_TIMEOUT: Duration = Duration::from_secs(300); // 5 minutes
 
+fn chat_stream<G: Send + 'static>(
+    response: reqwest::Response,
+    lease: Option<G>,
+) -> impl tokio_stream::Stream<Item = std::io::Result<Bytes>> {
+    let is_sse = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| s.contains("text/event-stream"));
+    async_stream::try_stream! {
+        // A cluster slot remains occupied until the stream is dropped.
+        let _lease = lease;
+        let mut chunks = response.bytes_stream();
+        if is_sse {
+            let lines = super::sse::lines(chunks);
+            tokio::pin!(lines);
+            while let Some(line) = lines.next().await {
+                yield enrich_chat_line(line?);
+            }
+        } else {
+            while let Some(chunk) = chunks.next().await {
+                yield chunk.map_err(std::io::Error::other)?;
+            }
+        }
+    }
+}
+
+fn enrich_chat_line(line: Bytes) -> Bytes {
+    let Ok(text) = std::str::from_utf8(&line) else {
+        return line;
+    };
+    let body = text.trim_end_matches(['\r', '\n']);
+    let Some(mut enriched) = super::files::enrich_deepseek_sse_line(body) else {
+        return line;
+    };
+    enriched.push_str(&text[body.len()..]);
+    Bytes::from(enriched)
+}
+
 /// POST /v1/chat/completions - OpenAI-compatible chat completions
 #[handler]
 pub async fn chat_completions(
@@ -126,7 +165,8 @@ pub async fn chat_completions(
         let claimed_by_sglang = state
             .sglang_router
             .as_ref()
-            .is_some_and(|r| r.routes_model(&model_name));
+            .is_some_and(|r| r.routes_model(&model_name))
+            || state.kdn_router.has_kdn_prefill_pair(&model_name).await;
         if !claimed_by_sglang && cluster.is_model_rejected(&model_name).await {
             crate::error::render_error(
                 res,
@@ -139,7 +179,7 @@ pub async fn chat_completions(
         if !claimed_by_sglang && cluster.routes_model(&model_name).await {
             let prefix_key = parsed_val
                 .as_ref()
-                .and_then(crate::cluster::extract_prefix_key_from_chat);
+                .and_then(crate::backend::extract_prefix_key_from_chat);
             let opts = crate::cluster::AcquireOptions {
                 prefix_key,
                 preferred_replica_id: None,
@@ -226,52 +266,7 @@ pub async fn chat_completions(
                             salvo::http::header::CACHE_CONTROL,
                             "no-cache".parse().unwrap(),
                         );
-                        let mut byte_stream = upstream_resp.bytes_stream();
-                        let body_stream = async_stream::stream! {
-                            // Hold lease for the entire stream lifetime so active_slots stays accurate.
-                            let _lease = lease;
-                            let mut pending = String::new();
-                            while let Some(item) = byte_stream.next().await {
-                                match item {
-                                    Ok(chunk) => {
-                                        let text = String::from_utf8_lossy(&chunk);
-                                        if pending.is_empty() && !text.contains("\"prompt_tokens\"") {
-                                            yield Ok::<Bytes, std::io::Error>(chunk);
-                                            continue;
-                                        }
-                                        pending.push_str(&text);
-                                        let mut out = String::new();
-                                        while let Some(nl) = pending.find('\n') {
-                                            let line = pending[..nl].trim_end_matches('\r');
-                                            if let Some(rewritten) = crate::handlers::files::enrich_deepseek_sse_line(line) {
-                                                out.push_str(&rewritten);
-                                                out.push('\n');
-                                            } else {
-                                                out.push_str(&pending[..=nl]);
-                                            }
-                                            pending.drain(..=nl);
-                                        }
-                                        if !out.is_empty() {
-                                            yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
-                                        }
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!("cluster upstream chat stream error: {err}");
-                                        yield Err(std::io::Error::other(err.to_string()));
-                                        break;
-                                    }
-                                }
-                            }
-                            if !pending.is_empty() {
-                                let line = pending.trim_end_matches('\r');
-                                if let Some(rewritten) = crate::handlers::files::enrich_deepseek_sse_line(line) {
-                                    yield Ok::<Bytes, std::io::Error>(Bytes::from(rewritten));
-                                } else {
-                                    yield Ok::<Bytes, std::io::Error>(Bytes::from(pending));
-                                }
-                            }
-                        };
-                        res.stream(body_stream);
+                        res.stream(chat_stream(upstream_resp, Some(lease)));
                     }
                 }
                 Err((code, msg)) => {
@@ -284,9 +279,178 @@ pub async fn chat_completions(
         }
     }
 
-    // If an upstream OASP/DS4F cluster backend is configured (OMINIX_RESPONSES_UPSTREAM_URL)
-    // and no explicit SGLang route claims this model, proxy raw JSON + SSE stream losslessly
-    // so reasoning_content, tool_calls, max_tokens, and usage pass through byte-for-byte.
+    // Unified health-aware KV-directory router (merges Ascend 910B, MLX, and multi-upstream
+    // HTTP backends while excluding unhealthy/draining replicas automatically).
+    if !state.kdn_router.is_empty().await {
+        let parsed_val = serde_json::from_slice::<serde_json::Value>(&raw_bytes).ok();
+        let model_name = parsed_val
+            .as_ref()
+            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(String::from))
+            .unwrap_or_default();
+        let claimed_by_sglang = state
+            .sglang_router
+            .as_ref()
+            .is_some_and(|r| r.routes_model(&model_name));
+        if !claimed_by_sglang && state.kdn_router.has_route_for_model(&model_name).await {
+            let prefix_key = parsed_val
+                .as_ref()
+                .and_then(crate::backend::extract_prefix_key_from_chat);
+            let require_vision = raw_bytes.windows(9).any(|w| w == b"image_url")
+                || raw_bytes.windows(11).any(|w| w == b"input_image")
+                || raw_bytes.windows(7).any(|w| w == b"file_id");
+            let estimated_tokens = raw_bytes.len() / 4;
+            let topo_links = state.topology_registry.snapshot().await.links;
+            let live_link = crate::backend::select_best_kdn_link(&topo_links);
+            let ctx_id = parsed_val
+                .as_ref()
+                .and_then(|v| v.pointer("/x_ominix_cache/ctx_id").and_then(|c| c.as_str()))
+                .map(str::to_string);
+            let route_req = crate::backend::KdnRouteRequest {
+                model_id: model_name.clone(),
+                prefix_key,
+                preferred_replica_id: None,
+                strict_preferred: false,
+                estimated_prompt_tokens: Some(estimated_tokens),
+                require_vision,
+                link: live_link.clone(),
+            };
+            let prepared_bytes =
+                match crate::handlers::files::prepare_deepseek_chat_bytes(raw_bytes).await {
+                    Ok(b) => b,
+                    Err((code, msg)) => {
+                        let sc = salvo::http::StatusCode::from_u16(code)
+                            .unwrap_or(salvo::http::StatusCode::BAD_REQUEST);
+                        crate::error::render_error(res, sc, &msg, "invalid_request_error");
+                        return Ok(());
+                    }
+                };
+            let orch_out = match state
+                .kdn_router
+                .orchestrate_prefill_and_lease(crate::backend::KdnOrchestrationRequest {
+                    route: route_req,
+                    total_prompt_tokens: estimated_tokens,
+                    cached_edge_tokens: 0,
+                    ctx_id,
+                    prompt_token_ids: None,
+                    explicit_chunk_ids: None,
+                    link: live_link,
+                    prefill_http_body: Some(prepared_bytes.clone()),
+                })
+                .await
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    let sc = salvo::http::StatusCode::from_u16(err.status)
+                        .unwrap_or(salvo::http::StatusCode::SERVICE_UNAVAILABLE);
+                    crate::error::render_error(res, sc, &err.message, &err.code);
+                    return Ok(());
+                }
+            };
+            if let Some(policy) = orch_out.transfer_policy {
+                if let Ok(hv) = format!("{policy:?}").parse() {
+                    res.headers_mut().insert("x-ominix-kdn-policy", hv);
+                }
+            }
+            if let Some(ref hint) = orch_out.swa_hint {
+                if let Ok(hv) = hint.swa_tail_tokens.to_string().parse() {
+                    res.headers_mut().insert("x-ominix-kdn-swa-tail", hv);
+                }
+            }
+            if let Some(ref origin_id) = orch_out.origin_replica_id {
+                if !orch_out.used_fallback {
+                    if let Ok(hv) = origin_id.parse() {
+                        res.headers_mut().insert("x-ominix-kdn-origin", hv);
+                    }
+                }
+            }
+            if let Some(ref imported_ctx) = orch_out.imported_ctx_id {
+                if let Ok(hv) = imported_ctx.parse() {
+                    res.headers_mut().insert("x-ominix-kdn-ctx-id", hv);
+                }
+            }
+            let lease = orch_out.decode_lease;
+            let accept_hdr = req
+                .headers()
+                .get(salvo::http::header::ACCEPT)
+                .and_then(|v| v.to_str().ok())
+                .map(String::from);
+            let replica_id = lease.replica_id.clone();
+            let node_id = lease.node_id.clone();
+            match lease.backend.chat_completions(prepared_bytes, accept_hdr).await {
+                Ok(crate::backend::BackendChatResponse::Stream { response: upstream_resp }) => {
+                    let status = salvo::http::StatusCode::from_u16(upstream_resp.status().as_u16())
+                        .unwrap_or(salvo::http::StatusCode::OK);
+                    res.status_code(status);
+                    let ct_string = upstream_resp
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    if let Some(ref ct_str) = ct_string {
+                        if let Ok(hv) = ct_str.parse() {
+                            res.headers_mut()
+                                .insert(salvo::http::header::CONTENT_TYPE, hv);
+                        }
+                    }
+                    if let Ok(hv) = replica_id.parse() {
+                        res.headers_mut().insert("x-ominix-replica-id", hv);
+                    }
+                    if let Ok(hv) = node_id.parse() {
+                        res.headers_mut().insert("x-ominix-node-id", hv);
+                    }
+                    let is_json = ct_string
+                        .as_deref()
+                        .is_some_and(|s| s.contains("application/json"));
+                    if is_json {
+                        match upstream_resp.bytes().await {
+                            Ok(body_bytes) => {
+                                if let Ok(mut val) =
+                                    serde_json::from_slice::<serde_json::Value>(&body_bytes)
+                                {
+                                    crate::handlers::files::enrich_deepseek_usage(&mut val);
+                                    res.render(Json(val));
+                                } else {
+                                    let _ = res.write_body(body_bytes);
+                                }
+                            }
+                            Err(err) => {
+                                crate::error::render_error(
+                                    res,
+                                    salvo::http::StatusCode::BAD_GATEWAY,
+                                    &format!("upstream response read error: {err}"),
+                                    "upstream_error",
+                                );
+                            }
+                        }
+                    } else {
+                        res.headers_mut().insert(
+                            salvo::http::header::CACHE_CONTROL,
+                            "no-cache".parse().unwrap(),
+                        );
+                        res.stream(chat_stream(upstream_resp, Some(lease)));
+                    }
+                }
+                Ok(crate::backend::BackendChatResponse::Json { status, mut body, .. }) => {
+                    let sc = salvo::http::StatusCode::from_u16(status)
+                        .unwrap_or(salvo::http::StatusCode::OK);
+                    res.status_code(sc);
+                    crate::handlers::files::enrich_deepseek_usage(&mut body);
+                    res.render(Json(body));
+                }
+                Err(err) => {
+                    if err.status == 502 {
+                        state.kdn_router.mark_unhealthy(&replica_id).await;
+                    }
+                    let status = salvo::http::StatusCode::from_u16(err.status)
+                        .unwrap_or(salvo::http::StatusCode::BAD_GATEWAY);
+                    crate::error::render_error(res, status, &err.message, &err.code);
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    // Fallback single upstream passthrough when KdnRouter is empty (`OMINIX_RESPONSES_UPSTREAM_URL`)
     if let Some(upstream) = state.responses_upstream.as_ref() {
         let model_name = serde_json::from_slice::<serde_json::Value>(&raw_bytes)
             .ok()
@@ -330,9 +494,6 @@ pub async fn chat_completions(
                                 .insert(salvo::http::header::CONTENT_TYPE, hv);
                         }
                     }
-                    let is_sse = ct_string
-                        .as_deref()
-                        .is_some_and(|s| s.contains("text/event-stream"));
                     let is_json = ct_string
                         .as_deref()
                         .is_some_and(|s| s.contains("application/json"));
@@ -355,74 +516,12 @@ pub async fn chat_completions(
                                 );
                             }
                         }
-                    } else if is_sse {
-                        res.headers_mut().insert(
-                            salvo::http::header::CACHE_CONTROL,
-                            "no-cache".parse().unwrap(),
-                        );
-                        let mut byte_stream = upstream_resp.bytes_stream();
-                        let body_stream = async_stream::stream! {
-                            let mut pending = String::new();
-                            while let Some(item) = byte_stream.next().await {
-                                match item {
-                                    Ok(chunk) => {
-                                        let text = String::from_utf8_lossy(&chunk);
-                                        if pending.is_empty() && !text.contains("\"prompt_tokens\"") {
-                                            yield Ok::<Bytes, std::io::Error>(chunk);
-                                            continue;
-                                        }
-                                        pending.push_str(&text);
-                                        let mut out = String::new();
-                                        while let Some(nl) = pending.find('\n') {
-                                            let line = pending[..nl].trim_end_matches('\r');
-                                            if let Some(rewritten) = crate::handlers::files::enrich_deepseek_sse_line(line) {
-                                                out.push_str(&rewritten);
-                                                out.push('\n');
-                                            } else {
-                                                out.push_str(&pending[..=nl]);
-                                            }
-                                            pending.drain(..=nl);
-                                        }
-                                        if !out.is_empty() {
-                                            yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
-                                        }
-                                    }
-                                    Err(err) => {
-                                        tracing::warn!("upstream chat stream error: {err}");
-                                        yield Err(std::io::Error::other(err.to_string()));
-                                        break;
-                                    }
-                                }
-                            }
-                            if !pending.is_empty() {
-                                let line = pending.trim_end_matches('\r');
-                                if let Some(rewritten) = crate::handlers::files::enrich_deepseek_sse_line(line) {
-                                    yield Ok::<Bytes, std::io::Error>(Bytes::from(rewritten));
-                                } else {
-                                    yield Ok::<Bytes, std::io::Error>(Bytes::from(pending));
-                                }
-                            }
-                        };
-                        res.stream(body_stream);
                     } else {
                         res.headers_mut().insert(
                             salvo::http::header::CACHE_CONTROL,
                             "no-cache".parse().unwrap(),
                         );
-                        let mut byte_stream = upstream_resp.bytes_stream();
-                        let body_stream = async_stream::stream! {
-                            while let Some(item) = byte_stream.next().await {
-                                match item {
-                                    Ok(chunk) => yield Ok::<Bytes, std::io::Error>(chunk),
-                                    Err(err) => {
-                                        tracing::warn!("upstream chat stream error: {err}");
-                                        yield Err(std::io::Error::other(err.to_string()));
-                                        break;
-                                    }
-                                }
-                            }
-                        };
-                        res.stream(body_stream);
+                        res.stream(chat_stream::<crate::cluster::ReplicaLease>(upstream_resp, None));
                     }
                 }
                 Err((code, msg)) => {
@@ -664,4 +763,27 @@ pub async fn chat_completions_ascend(
 
     res.render(Json(response));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn usage_enrichment_preserves_chinese_text_and_line_endings() {
+        let data = "data: {\"delta\":\"现金流\",\"usage\":{\"prompt_tokens\":12}}\r\n\r\ndata: [DONE]\n\n";
+        let bytes = data.as_bytes().chunks(1).map(|s| Ok(Bytes::copy_from_slice(s)));
+        let lines = super::super::sse::lines(tokio_stream::iter(bytes));
+        tokio::pin!(lines);
+        let mut output = Vec::new();
+        while let Some(line) = lines.next().await {
+            output.extend_from_slice(&enrich_chat_line(line.unwrap()));
+        }
+        let output = std::str::from_utf8(&output).unwrap();
+        let json = output.strip_prefix("data: ").unwrap()
+            .strip_suffix("\r\n\r\ndata: [DONE]\n\n").unwrap();
+        let event: serde_json::Value = serde_json::from_str(json).unwrap();
+        assert_eq!(event["delta"], "现金流");
+        assert_eq!(event["usage"]["prompt_cache_miss_tokens"], 12);
+    }
 }

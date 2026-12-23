@@ -18,6 +18,7 @@ use eyre::Context;
 use salvo::prelude::*;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
+mod backend;
 mod chip;
 mod cluster;
 mod config;
@@ -30,6 +31,7 @@ mod engines;
 mod handlers;
 mod inference;
 mod model_registry;
+mod ops;
 mod router;
 
 mod model_config;
@@ -231,6 +233,7 @@ async fn main() -> eyre::Result<()> {
         );
     }
 
+    let topology_registry = std::sync::Arc::new(cluster::ClusterTopologyRegistry::default());
     let cluster = match cluster::ClusterConfig::from_env()? {
         Some(cfg) => {
             tracing::info!(
@@ -241,12 +244,57 @@ async fn main() -> eyre::Result<()> {
                 hard_wired_gb = cfg.hard_wired_gb,
                 "Configured ADR 0005 cluster scheduler (OMINIX_CLUSTER_CONFIG)"
             );
+            topology_registry.seed_from_cluster_config(&cfg).await;
             let sched = cluster::ClusterScheduler::new(cfg);
+            sched.attach_topology_registry(std::sync::Arc::clone(&topology_registry));
             let _bg = sched.spawn_background_loops();
             Some(sched)
         }
         None => None,
     };
+
+    // Background stale-node heartbeat sweeper for dynamically joined nodes.
+    {
+        let reg_sweep = std::sync::Arc::clone(&topology_registry);
+        let sched_sweep = cluster.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let offline = reg_sweep.sweep_stale_nodes(now).await;
+                if let Some(ref sc) = sched_sweep {
+                    for nid in offline {
+                        sc.set_node_schedulable(&nid, false).await;
+                    }
+                }
+            }
+        });
+    }
+
+    let model_catalog = std::sync::Arc::new(backend::ModelCatalog::new());
+    if let Some(ref sched) = cluster {
+        for entry in sched.catalog_entries().await {
+            model_catalog.upsert(entry).await;
+        }
+    }
+    let sglang_arc = sglang_router.map(std::sync::Arc::new);
+    let kdn_router = backend::KdnRouter::from_env_and_backends(
+        responses_upstream.as_deref(),
+        sglang_arc.clone(),
+    );
+    if !kdn_router.is_empty().await {
+        let _kdn_bg = kdn_router.spawn_background_refresh(
+            std::sync::Arc::clone(&model_catalog),
+            std::time::Duration::from_secs(5),
+        );
+    }
+
+    let ops = std::sync::Arc::new(ops::OpsEngine::default());
 
     let state = AppState {
         inference_tx,
@@ -257,7 +305,7 @@ async fn main() -> eyre::Result<()> {
         download_progress_tx,
         download_cancel_flags,
         server_config,
-        sglang_router: sglang_router.map(std::sync::Arc::new),
+        sglang_router: sglang_arc,
         ascend_cluster,
         ascend_config,
         ascend_tts_backend,
@@ -268,7 +316,40 @@ async fn main() -> eyre::Result<()> {
         active_responses: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         oasp_runtime: std::sync::Arc::new(handlers::oasp::OaspRuntime::default()),
         cluster,
+        model_catalog,
+        kdn_router,
+        topology_registry,
+        ops,
     };
+
+    if state.ops.config.enabled {
+        let ops_state = state.clone();
+        let interval_secs = state.ops.config.interval_secs.max(5);
+        tracing::info!(
+            interval_secs,
+            primary_model = %state.ops.config.primary_model,
+            escalation_model = %state.ops.config.escalation_model,
+            auto_heal_tier1 = state.ops.config.auto_heal_tier1,
+            "Starting octos-driven autonomous OpsLoop background task"
+        );
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(interval_secs));
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                let report = ops::run_ops_loop_cycle_once(&ops_state).await;
+                if report.anomalies_detected > 0 {
+                    tracing::info!(
+                        ts_ms = report.ts_ms,
+                        cluster_epoch = report.cluster_epoch,
+                        anomalies = report.anomalies_detected,
+                        diagnoses = report.diagnoses.len(),
+                        "OpsLoop cycle completed"
+                    );
+                }
+            }
+        });
+    }
 
     #[cfg(unix)]
     if let Some(oasp_sock) = handlers::oasp::resolve_oasp_socket_path() {
@@ -304,6 +385,24 @@ async fn main() -> eyre::Result<()> {
     // advertise IPv4 loopback; concrete IPv4, IPv6, and hostname binds retain
     // their selected host.
     let api_url = discovery_url(&listen_host, config.port);
+    if let Ok(udp_bind) = std::env::var("OMINIX_DISCOVERY_UDP_BIND") {
+        let udp_bind = udp_bind.trim().to_string();
+        if !udp_bind.is_empty() {
+            let advertise = std::env::var("OMINIX_CONTROL_PLANE_ADVERTISE_URL")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| api_url.clone());
+            match cluster::node_agent::spawn_control_plane_udp_beacon(&udp_bind, advertise.clone()).await {
+                Ok((addr, _handle)) => {
+                    tracing::info!(%addr, advertise = %advertise, "Started LAN UDP node discovery beacon");
+                }
+                Err(e) => {
+                    tracing::warn!(bind = %udp_bind, "Failed to start LAN UDP node discovery beacon: {e}");
+                }
+            }
+        }
+    }
     if let Some(home) = std::env::var_os("HOME") {
         let discovery_dir = std::path::Path::new(&home).join(".ominix");
         let _ = std::fs::create_dir_all(&discovery_dir);
@@ -345,8 +444,17 @@ async fn main() -> eyre::Result<()> {
     tracing::info!("  GET    /v1/ascend/cluster        (Ascend 8x910B / 2x8x910B Cluster Status)");
     tracing::info!("  POST   /v1/ascend/mode           (Switch perf / throughput / 2node mode)");
     tracing::info!("  WS     /v1/ominix/ws             (ADR 0002 ominix-inference/v1 JSON-RPC 2.0)");
+    tracing::info!("  GET    /metrics                  (Prometheus 4-layer cluster telemetry)");
     tracing::info!("  GET    /v1/cluster/state         (ADR 0005 Cluster scheduler telemetry)");
+    tracing::info!("  GET    /v1/cluster/topology      (Dynamic cluster topology snapshot)");
+    tracing::info!("  GET    /v1/cluster/nodes         (Dynamic cluster nodes registry)");
+    tracing::info!("  POST   /v1/cluster/nodes/join    (Zero-downtime node join)");
     tracing::info!("  POST   /v1/cluster/rebalance     (ADR 0005 Cluster rebalance / mode control)");
+    tracing::info!("  GET    /v1/ops/version           (Versioned Ops Control Plane manifest)");
+    tracing::info!("  GET    /v1/ops/topology          (Dashboard topology snapshot + WS /stream)");
+    tracing::info!("  GET    /v1/ops/telemetry         (Dashboard 4-layer telemetry + WS /stream)");
+    tracing::info!("  POST   /v1/ops/agent/diagnose    (octos OpsLoop diagnostic cycle)");
+    tracing::info!("  POST   /v1/ops/agent/chat        (Natural-language AIOps via local Qwen4/DeepSeek)");
     tracing::info!("  --- TTS (model-specific) ---");
     tracing::info!("  POST /v1/audio/tts/qwen3       (Qwen3-TTS preset voices)");
     tracing::info!("  POST /v1/audio/tts/clone        (Qwen3-TTS voice cloning)");

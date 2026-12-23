@@ -249,6 +249,9 @@ pub struct ModelPolicy {
     pub scale_out_sustain_ms: Option<u64>,
     #[serde(default)]
     pub preferred_nodes: Vec<String>,
+    /// Hard node allowlist: when non-empty, dynamic placement ONLY considers these `node_id`s.
+    #[serde(default)]
+    pub allowed_nodes: Vec<String>,
     #[serde(default)]
     pub static_upstreams: Vec<StaticUpstream>,
     /// Marks a distributed/primary LLM (e.g. `DeepSeek-V4.1-Flash` TP=4) whose active
@@ -262,6 +265,18 @@ pub struct ModelPolicy {
     pub max_model_len: Option<u64>,
     #[serde(default)]
     pub max_output_tokens: Option<u64>,
+    /// Supported accelerator architectures (`ascend | mlx | cuda | cpu`). Empty = any/default.
+    #[serde(default)]
+    pub supported_arch: Vec<String>,
+    /// Latency / QoS class override (`realtime | interactive | batch`).
+    #[serde(default)]
+    pub latency_class: Option<String>,
+    /// Optional LMKDN KV-Cache profile identifier (e.g. `"dsv41-mla-swa-nvfp4"`).
+    #[serde(default)]
+    pub kdn_profile_id: Option<String>,
+    /// Explicit vision capability flag (also inferred dynamically from `/health` & `/v1/models`).
+    #[serde(default)]
+    pub vision: bool,
 }
 
 impl ModelPolicy {
@@ -297,7 +312,10 @@ impl ModelPolicy {
                 }
             }
             "tts" => &["/v1/audio/speech", "/v1/oasp/ws"],
-            "image" => &["/v1/images/generations"],
+            "realtime_h3" | "h3" => &["/v1/realtime", "/v1/oasp/ws"],
+            "ocr" => &["/v1/chat/completions", "/v1/vlm/completions", "/v1/files", "/v1/oasp/ws"],
+            "image" | "image_gen" => &["/v1/images/generations"],
+            "embed" | "embedding" => &["/v1/embeddings"],
             "vlm" => &[
                 "/v1/chat/completions",
                 "/v1/responses",
@@ -659,11 +677,16 @@ launch_cmd = ["qwen4-serve", "--port", "{port}"]
             scale_out_queue_depth: None,
             scale_out_sustain_ms: None,
             preferred_nodes: vec![],
+            allowed_nodes: vec![],
             static_upstreams: vec![],
             is_primary_distributed: false,
             local_in_process: false,
             max_model_len: None,
             max_output_tokens: None,
+            supported_arch: vec![],
+            latency_class: None,
+            kdn_profile_id: None,
+            vision: false,
         });
         assert!(cfg2.validate().is_err());
     }

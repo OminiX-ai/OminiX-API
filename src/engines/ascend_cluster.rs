@@ -2836,6 +2836,10 @@ vllm:prefix_cache_queries_total{engine="0"} 10000.0
             active_responses: Arc::new(AtomicUsize::new(0)),
             oasp_runtime: Arc::new(crate::handlers::oasp::OaspRuntime::default()),
             cluster: None,
+            model_catalog: Arc::new(crate::backend::ModelCatalog::new()),
+            kdn_router: Arc::new(crate::backend::KdnRouter::new()),
+            topology_registry: Arc::new(crate::cluster::ClusterTopologyRegistry::default()),
+            ops: Arc::new(crate::ops::OpsEngine::default()),
         };
 
         // 1. Live engine/state scrapes mock vLLM /metrics
@@ -3076,6 +3080,10 @@ vllm:prefix_cache_queries_total{engine="0"} 10000.0
             active_responses: Arc::new(AtomicUsize::new(0)),
             oasp_runtime: Arc::new(crate::handlers::oasp::OaspRuntime::default()),
             cluster: None,
+            model_catalog: Arc::new(crate::backend::ModelCatalog::new()),
+            kdn_router: Arc::new(crate::backend::KdnRouter::new()),
+            topology_registry: Arc::new(crate::cluster::ClusterTopologyRegistry::default()),
+            ops: Arc::new(crate::ops::OpsEngine::default()),
         });
 
         let c_bg = Arc::clone(&cluster);

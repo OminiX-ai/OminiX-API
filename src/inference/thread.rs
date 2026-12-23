@@ -11,7 +11,7 @@ use crate::engines::{asr, image, llm, tts, vlm};
 use crate::inference::tts_pool::{Qwen3TtsEngines, TtsPoolConfig};
 use crate::types::{TranscriptionRequest, TranscriptionResponse};
 
-use super::super::{InferenceRequest, ModelStatus};
+use super::super::{AudioChunk, InferenceRequest, ModelStatus};
 
 /// One transcription waiting to be served, with the caller to reply to.
 struct PendingTranscribe {
@@ -295,18 +295,18 @@ pub fn inference_thread(
                 if let Some(ref mut engine) = tts_engine {
                     match engine.synthesize(&request) {
                         Ok(wav_data) => {
-                            let _ = chunk_tx.blocking_send(super::AudioChunk::Pcm(wav_data));
-                            let _ = chunk_tx.blocking_send(super::AudioChunk::Done {
+                            let _ = chunk_tx.blocking_send(AudioChunk::Pcm(wav_data));
+                            let _ = chunk_tx.blocking_send(AudioChunk::Done {
                                 total_samples: 0,
                                 duration_secs: 0.0,
                             });
                         }
                         Err(e) => {
-                            let _ = chunk_tx.blocking_send(super::AudioChunk::Error(e.to_string()));
+                            let _ = chunk_tx.blocking_send(AudioChunk::Error(e.to_string()));
                         }
                     }
                 } else {
-                    let _ = chunk_tx.blocking_send(super::AudioChunk::Error(
+                    let _ = chunk_tx.blocking_send(AudioChunk::Error(
                         "GPT-SoVITS model not loaded".to_string(),
                     ));
                 }

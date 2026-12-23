@@ -32,7 +32,7 @@ pub(crate) async fn send_and_wait<T>(
         .map_err(|_| StatusError::internal_server_error())?
         .map_err(|e| {
             tracing::error!("Inference error: {}", e);
-            StatusError::internal_server_error()
+            StatusError::internal_server_error().detail(e.to_string())
         })
 }
 

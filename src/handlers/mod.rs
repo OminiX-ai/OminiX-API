@@ -1,6 +1,7 @@
 pub mod ascend_cluster;
 pub mod audio;
 pub mod chat;
+pub mod cluster_nodes;
 pub mod download;
 pub mod files;
 pub mod health;
@@ -8,7 +9,9 @@ pub mod helpers;
 pub mod image;
 pub mod models;
 pub mod oasp;
+pub mod ops;
 pub mod responses;
+pub(crate) mod sse;
 pub mod training;
 pub mod version;
 pub mod vlm;

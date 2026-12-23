@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use tokio::sync::{broadcast, mpsc, RwLock};
 
-use crate::cluster::ClusterScheduler;
+use crate::backend::{KdnRouter, ModelCatalog};
+use crate::cluster::{ClusterScheduler, ClusterTopologyRegistry};
 use crate::download;
 use crate::engines::ascend::AscendConfig;
 use crate::engines::ascend_cluster::AscendClusterRouter;
@@ -12,6 +13,7 @@ use crate::engines::tts_trait::TextToSpeech;
 use crate::handlers::oasp::OaspRuntime;
 use crate::handlers::responses::ResponsesUpstream;
 use crate::inference::InferenceRequest;
+use crate::ops::OpsEngine;
 use crate::server_config::ServerConfig;
 use crate::training;
 use crate::types::{DownloadProgressEvent, ResponseStore, TrainingProgressEvent};
@@ -63,4 +65,12 @@ pub struct AppState {
     /// Optional ADR 0005 cluster placement & dynamic multi-model load/evict scheduler
     /// (enabled via `OMINIX_CLUSTER_CONFIG`).
     pub cluster: Option<Arc<ClusterScheduler>>,
+    /// Unified v2 multi-model / multi-modal catalog (merges config, `/health`, `/v1/models`, and disk inventory).
+    pub model_catalog: Arc<ModelCatalog>,
+    /// Unified v2 health-aware KV-directory router (merges Ascend, MLX, and SGLang/CUDA backends).
+    pub kdn_router: Arc<KdnRouter>,
+    /// Dynamic global node & topology registry (Discovery, Join, Heartbeat, Cordon, Drain, Leave).
+    pub topology_registry: Arc<ClusterTopologyRegistry>,
+    /// Versioned v2 Ops Control Plane engine (telemetry, incidents, approvals, audit, `octos` OpsLoop).
+    pub ops: Arc<OpsEngine>,
 }
