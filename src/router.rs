@@ -1,10 +1,144 @@
 use std::sync::OnceLock;
 
-use salvo::cors::*;
+use salvo::http::{HeaderValue, Method, StatusCode};
 use salvo::prelude::*;
 
 use crate::handlers;
 use crate::state::AppState;
+
+/// Parsed CORS origin policy from `OMINIX_CORS_ALLOW_ORIGIN`.
+#[derive(Debug, Clone)]
+enum CorsOriginPolicy {
+    /// Disabled (e.g., `OMINIX_CORS_ALLOW_ORIGIN=none` or CUDA loopback mode without explicit override).
+    Disabled,
+    /// Allow any origin (`*` or default local-dev mode).
+    Any,
+    /// Allow only explicitly listed origins (comma-separated in `OMINIX_CORS_ALLOW_ORIGIN`).
+    AllowList(Vec<String>),
+}
+
+impl CorsOriginPolicy {
+    fn resolve(cuda_routing_enabled: bool) -> Self {
+        if let Ok(raw) = std::env::var("OMINIX_CORS_ALLOW_ORIGIN") {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case("none")
+                || trimmed.eq_ignore_ascii_case("disabled")
+            {
+                return Self::Disabled;
+            }
+            if trimmed == "*" {
+                return Self::Any;
+            }
+            let list: Vec<String> = trimmed
+                .split(',')
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            return if list.is_empty() {
+                Self::Disabled
+            } else {
+                Self::AllowList(list)
+            };
+        }
+        if cuda_routing_enabled {
+            Self::Disabled
+        } else {
+            Self::Any
+        }
+    }
+
+    fn allowed_origin_for(&self, origin: Option<&str>) -> Option<String> {
+        match self {
+            Self::Disabled => None,
+            Self::Any => match origin {
+                Some(o) if !o.trim().is_empty() => Some(o.trim().to_string()),
+                _ => Some("*".to_string()),
+            },
+            Self::AllowList(list) => {
+                let req_origin = origin?.trim().trim_end_matches('/');
+                if list
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(req_origin))
+                {
+                    Some(req_origin.to_string())
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+#[handler]
+async fn cors_preflight_noop(res: &mut Response) {
+    if res.status_code.is_none() {
+        res.status_code(StatusCode::NO_CONTENT);
+    }
+}
+
+#[derive(Clone)]
+struct CorsMiddleware {
+    policy: CorsOriginPolicy,
+}
+
+#[async_trait]
+impl Handler for CorsMiddleware {
+    async fn handle(
+        &self,
+        req: &mut Request,
+        depot: &mut Depot,
+        res: &mut Response,
+        ctrl: &mut FlowCtrl,
+    ) {
+        let req_origin = req
+            .headers()
+            .get(salvo::http::header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+
+        if let Some(allowed) = self.policy.allowed_origin_for(req_origin.as_deref()) {
+            let headers = res.headers_mut();
+            if let Ok(hv) = HeaderValue::from_str(&allowed) {
+                headers.insert(salvo::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, hv);
+            }
+            if allowed != "*" {
+                headers.insert(
+                    salvo::http::header::VARY,
+                    HeaderValue::from_static("Origin"),
+                );
+            }
+            headers.insert(
+                salvo::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+            );
+            headers.insert(
+                salvo::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static(
+                    "Authorization, Content-Type, Accept, Cache-Control, Last-Event-ID, X-Requested-With",
+                ),
+            );
+            headers.insert(
+                salvo::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                HeaderValue::from_static(
+                    "X-OminiX-Replica-Id, X-OminiX-Node-Id, X-OminiX-Kdn-Policy, X-OminiX-Kdn-Swa-Tail, X-OminiX-Cluster-Epoch",
+                ),
+            );
+            headers.insert(
+                salvo::http::header::ACCESS_CONTROL_MAX_AGE,
+                HeaderValue::from_static("86400"),
+            );
+
+            if *req.method() == Method::OPTIONS {
+                res.status_code(StatusCode::NO_CONTENT);
+                ctrl.skip_rest();
+                return;
+            }
+        }
+
+        ctrl.call_next(req, depot, res).await;
+    }
+}
 
 fn configured_api_key() -> Option<&'static str> {
     static KEY: OnceLock<Option<String>> = OnceLock::new();
@@ -31,6 +165,10 @@ async fn bearer_auth_hoop(
     res: &mut Response,
     ctrl: &mut FlowCtrl,
 ) {
+    if *req.method() == Method::OPTIONS {
+        ctrl.call_next(req, depot, res).await;
+        return;
+    }
     let Some(expected) = configured_api_key() else {
         ctrl.call_next(req, depot, res).await;
         return;
@@ -66,23 +204,21 @@ async fn bearer_auth_hoop(
 
 pub fn build_router(state: AppState) -> Router {
     let cuda_routing_enabled = state.sglang_router.is_some();
-    let cors = Cors::new()
-        .allow_origin(AllowOrigin::any())
-        .allow_methods(AllowMethods::any())
-        .allow_headers(AllowHeaders::any())
-        .into_handler();
+    let cors_policy = CorsOriginPolicy::resolve(cuda_routing_enabled);
 
+    let cors_enabled = !matches!(cors_policy, CorsOriginPolicy::Disabled);
     let router = Router::new().hoop(affix_state::inject(state));
-    // With a CUDA route, loopback is the default security boundary. Wildcard
-    // CORS would let arbitrary web pages spend local/remote compute through a
-    // browser, so only the backward-compatible local-MLX mode enables it.
-    let router = if cuda_routing_enabled {
+    // With a CUDA route, loopback is the default security boundary unless
+    // `OMINIX_CORS_ALLOW_ORIGIN` explicitly configures allowed console origins.
+    let router = if !cors_enabled {
         router
     } else {
-        router.hoop(cors)
+        router.hoop(CorsMiddleware {
+            policy: cors_policy,
+        })
     };
 
-    router
+    let router = router
         .push(Router::with_path("health").get(handlers::health::health))
         .push(Router::with_path("readyz").get(handlers::health::readiness))
         .push(Router::with_path("version").get(handlers::version::get_version))
@@ -222,6 +358,7 @@ pub fn build_router(state: AppState) -> Router {
                         .push(
                             Router::with_path("incidents")
                                 .push(Router::new().get(handlers::ops::ops_list_incidents))
+                                .push(Router::with_path("stream").get(handlers::ops::ops_incidents_stream))
                                 .push(
                                     Router::with_path("{id}/resolve")
                                         .post(handlers::ops::ops_resolve_incident),
@@ -294,5 +431,16 @@ pub fn build_router(state: AppState) -> Router {
                     )
                 )
         )
-        .push(Router::with_path("ws/v1/tts").get(handlers::ws_tts::ws_tts))
+        .push(Router::with_path("ws/v1/tts").get(handlers::ws_tts::ws_tts));
+
+    if cors_enabled {
+        router.push(
+            Router::new()
+                .filter(salvo::routing::filters::options())
+                .options(cors_preflight_noop)
+                .push(Router::with_path("{**rest}").options(cors_preflight_noop)),
+        )
+    } else {
+        router
+    }
 }

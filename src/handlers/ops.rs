@@ -1,8 +1,10 @@
 //! Versioned `/v1/ops/*` Control Plane REST + WebSocket APIs for the separate
 //! Dashboard repository, plus Prometheus `GET /metrics` (PRD §1.5 & §1.7).
 
+use std::convert::Infallible;
 use std::time::Duration;
 
+use salvo::http::HeaderValue;
 use salvo::prelude::*;
 use salvo::websocket::{Message as WsMessage, WebSocket, WebSocketUpgrade};
 use serde::Deserialize;
@@ -11,12 +13,60 @@ use serde_json::{json, Value};
 use crate::error::render_error;
 use crate::ops::{
     collect_telemetry_snapshot, execute_ops_tool, handle_natural_language_ops, list_ops_tools,
-    render_prometheus, run_ops_loop_cycle_once, ApprovalStatus, OpsAgentRequest,
+    now_ms, render_prometheus, run_ops_loop_cycle_once, ApprovalStatus, OpsAgentRequest,
     OpsToolCallRequest, OPS_API_VERSION,
 };
 use crate::state::AppState;
 
 use super::helpers::get_state;
+
+fn wants_websocket(req: &Request) -> bool {
+    req.headers()
+        .get(salvo::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+}
+
+fn configure_sse_headers(res: &mut Response) {
+    let h = res.headers_mut();
+    h.insert(
+        salvo::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    h.insert(
+        salvo::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-transform"),
+    );
+    h.insert(
+        salvo::http::header::CONNECTION,
+        HeaderValue::from_static("keep-alive"),
+    );
+    h.insert("x-accel-buffering", HeaderValue::from_static("no"));
+}
+
+fn sse_frame(event: &str, data_json: &str) -> String {
+    format!("event: {event}\ndata: {data_json}\n\n")
+}
+
+fn sse_heartbeat_comment() -> String {
+    format!(": heartbeat {}\n\n", now_ms())
+}
+
+fn parse_heartbeat_duration(req: &Request) -> Duration {
+    let ms = req
+        .query::<u64>("heartbeat_ms")
+        .unwrap_or(15_000)
+        .clamp(100, 60_000);
+    Duration::from_millis(ms)
+}
+
+fn parse_telemetry_interval(req: &Request) -> Duration {
+    let ms = req
+        .query::<u64>("interval_ms")
+        .unwrap_or(2_000)
+        .clamp(100, 60_000);
+    Duration::from_millis(ms)
+}
 
 /// GET /metrics — Prometheus text exposition (`text/plain; version=0.0.4`)
 #[handler]
@@ -82,11 +132,15 @@ pub async fn ops_version(depot: &mut Depot, res: &mut Response) -> Result<(), St
 pub async fn ops_topology(depot: &mut Depot, res: &mut Response) -> Result<(), StatusError> {
     let state = get_state(depot)?;
     let snap = state.topology_registry.snapshot().await;
+    if let Ok(hv) = snap.cluster_epoch.to_string().parse() {
+        res.headers_mut().insert("x-ominix-cluster-epoch", hv);
+    }
     res.render(Json(snap));
     Ok(())
 }
 
-/// WS /v1/ops/topology/stream — Real-time topology stream for Dashboard map updates.
+/// GET /v1/ops/topology/stream — Real-time topology stream (SSE `text/event-stream` + heartbeats,
+/// or WebSocket when `Upgrade: websocket` is requested).
 #[handler]
 pub async fn ops_topology_stream(
     req: &mut Request,
@@ -94,9 +148,46 @@ pub async fn ops_topology_stream(
     res: &mut Response,
 ) -> Result<(), StatusError> {
     let state = get_state(depot)?.clone();
-    WebSocketUpgrade::new()
-        .upgrade(req, res, |ws| handle_topology_ws(ws, state))
-        .await
+    if wants_websocket(req) {
+        return WebSocketUpgrade::new()
+            .upgrade(req, res, |ws| handle_topology_ws(ws, state))
+            .await;
+    }
+
+    let hb_dur = parse_heartbeat_duration(req);
+    configure_sse_headers(res);
+    let stream = async_stream::stream! {
+        let mut rx = state.topology_registry.subscribe();
+        let initial = state.topology_registry.snapshot().await;
+        let init_json = serde_json::to_string(&initial).unwrap_or_else(|_| "{}".into());
+        yield Ok::<String, Infallible>(sse_frame("topology", &init_json));
+
+        let mut hb = tokio::time::interval(hb_dur);
+        hb.tick().await;
+        loop {
+            tokio::select! {
+                maybe_snap = rx.recv() => {
+                    match maybe_snap {
+                        Ok(snap) => {
+                            let data = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
+                            yield Ok::<String, Infallible>(sse_frame("topology", &data));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let fresh = state.topology_registry.snapshot().await;
+                            let data = serde_json::to_string(&fresh).unwrap_or_else(|_| "{}".into());
+                            yield Ok::<String, Infallible>(sse_frame("topology", &data));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                _ = hb.tick() => {
+                    yield Ok::<String, Infallible>(sse_heartbeat_comment());
+                }
+            }
+        }
+    };
+    res.stream(stream);
+    Ok(())
 }
 
 async fn handle_topology_ws(mut ws: WebSocket, state: AppState) {
@@ -146,11 +237,15 @@ async fn handle_topology_ws(mut ws: WebSocket, state: AppState) {
 pub async fn ops_telemetry(depot: &mut Depot, res: &mut Response) -> Result<(), StatusError> {
     let state = get_state(depot)?;
     let snap = collect_telemetry_snapshot(state).await;
+    if let Ok(hv) = snap.cluster_epoch.to_string().parse() {
+        res.headers_mut().insert("x-ominix-cluster-epoch", hv);
+    }
     res.render(Json(snap));
     Ok(())
 }
 
-/// WS /v1/ops/telemetry/stream — Real-time telemetry + OpsEvent stream for Dashboard.
+/// GET /v1/ops/telemetry/stream — Real-time telemetry + OpsEvent stream (SSE `text/event-stream`
+/// + heartbeats, or WebSocket when `Upgrade: websocket` is requested).
 #[handler]
 pub async fn ops_telemetry_stream(
     req: &mut Request,
@@ -158,9 +253,139 @@ pub async fn ops_telemetry_stream(
     res: &mut Response,
 ) -> Result<(), StatusError> {
     let state = get_state(depot)?.clone();
-    WebSocketUpgrade::new()
-        .upgrade(req, res, |ws| handle_telemetry_ws(ws, state))
-        .await
+    if wants_websocket(req) {
+        return WebSocketUpgrade::new()
+            .upgrade(req, res, |ws| handle_telemetry_ws(ws, state))
+            .await;
+    }
+
+    let sample_dur = parse_telemetry_interval(req);
+    let hb_dur = parse_heartbeat_duration(req);
+    configure_sse_headers(res);
+    let stream = async_stream::stream! {
+        let mut ev_rx = state.ops.subscribe_events();
+        let initial = collect_telemetry_snapshot(&state).await;
+        let init_json = serde_json::to_string(&initial).unwrap_or_else(|_| "{}".into());
+        yield Ok::<String, Infallible>(sse_frame("telemetry", &init_json));
+
+        let mut tick = tokio::time::interval(sample_dur);
+        tick.tick().await;
+        let mut hb = tokio::time::interval(hb_dur);
+        hb.tick().await;
+
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let snap = collect_telemetry_snapshot(&state).await;
+                    let data = serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into());
+                    yield Ok::<String, Infallible>(sse_frame("telemetry", &data));
+                }
+                maybe_ev = ev_rx.recv() => {
+                    if let Ok(ev) = maybe_ev {
+                        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                        yield Ok::<String, Infallible>(sse_frame("ops_event", &data));
+                    }
+                }
+                _ = hb.tick() => {
+                    yield Ok::<String, Infallible>(sse_heartbeat_comment());
+                }
+            }
+        }
+    };
+    res.stream(stream);
+    Ok(())
+}
+
+/// GET /v1/ops/incidents/stream — Real-time incident, approval & OpsLoop stream (SSE `text/event-stream`
+/// + heartbeats, or WebSocket when `Upgrade: websocket` is requested).
+#[handler]
+pub async fn ops_incidents_stream(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<(), StatusError> {
+    let state = get_state(depot)?.clone();
+    if wants_websocket(req) {
+        return WebSocketUpgrade::new()
+            .upgrade(req, res, |ws| handle_incidents_ws(ws, state))
+            .await;
+    }
+
+    let hb_dur = parse_heartbeat_duration(req);
+    configure_sse_headers(res);
+    let stream = async_stream::stream! {
+        let mut ev_rx = state.ops.subscribe_events();
+        let init_payload = json!({
+            "api_version": OPS_API_VERSION,
+            "incidents": state.ops.list_incidents().await,
+            "approvals": state.ops.list_approvals().await,
+        });
+        yield Ok::<String, Infallible>(sse_frame("incidents_snapshot", &init_payload.to_string()));
+
+        let mut hb = tokio::time::interval(hb_dur);
+        hb.tick().await;
+        loop {
+            tokio::select! {
+                maybe_ev = ev_rx.recv() => {
+                    match maybe_ev {
+                        Ok(ev) => {
+                            let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
+                            yield Ok::<String, Infallible>(sse_frame("ops_event", &data));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let fresh = json!({
+                                "api_version": OPS_API_VERSION,
+                                "incidents": state.ops.list_incidents().await,
+                                "approvals": state.ops.list_approvals().await,
+                            });
+                            yield Ok::<String, Infallible>(sse_frame("incidents_snapshot", &fresh.to_string()));
+                        }
+                        Err(_) => break,
+                    }
+                }
+                _ = hb.tick() => {
+                    yield Ok::<String, Infallible>(sse_heartbeat_comment());
+                }
+            }
+        }
+    };
+    res.stream(stream);
+    Ok(())
+}
+
+async fn handle_incidents_ws(mut ws: WebSocket, state: AppState) {
+    let mut ev_rx = state.ops.subscribe_events();
+    let init = json!({
+        "kind": "incidents_snapshot",
+        "payload": {
+            "api_version": OPS_API_VERSION,
+            "incidents": state.ops.list_incidents().await,
+            "approvals": state.ops.list_approvals().await,
+        }
+    })
+    .to_string();
+    if ws.send(WsMessage::text(init)).await.is_err() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            maybe_ev = ev_rx.recv() => {
+                if let Ok(ev) = maybe_ev {
+                    let frame = json!({"kind": "ops_event", "payload": ev}).to_string();
+                    if ws.send(WsMessage::text(frame)).await.is_err() {
+                        break;
+                    }
+                }
+            }
+            maybe_in = ws.recv() => {
+                match maybe_in {
+                    Some(Ok(msg)) if msg.is_close() => break,
+                    None | Some(Err(_)) => break,
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 async fn handle_telemetry_ws(mut ws: WebSocket, state: AppState) {
@@ -885,5 +1110,175 @@ mod tests {
 
         api_task.abort();
         llm_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_and_sse_streams_with_heartbeats_for_console_frontend() {
+        use tokio_stream::StreamExt;
+
+        let topo = Arc::new(ClusterTopologyRegistry::default());
+        let ops = Arc::new(OpsEngine::new(OpsLoopConfig {
+            octos_bin: None,
+            ..OpsLoopConfig::default()
+        }));
+
+        let (inf_tx, mut inf_rx) = mpsc::channel::<InferenceRequest>(4);
+        let inf_task = tokio::spawn(async move {
+            while let Some(req) = inf_rx.recv().await {
+                if let InferenceRequest::GetModelStatus { response_tx } = req {
+                    let _ = response_tx.send(crate::inference::ModelStatus {
+                        llm: None,
+                        llm_context_length: None,
+                        asr: None,
+                        tts: None,
+                        qwen3_tts: None,
+                        image: None,
+                        vlm: None,
+                        vlm_context_length: None,
+                        ascend: None,
+                    });
+                }
+            }
+        });
+        let (tr_tx, _) = mpsc::channel(1);
+        let (pr_tx, _) = broadcast::channel(1);
+        let (dl_tx, _) = mpsc::channel(1);
+        let (dlp_tx, _) = broadcast::channel(1);
+        let state = AppState {
+            inference_tx: inf_tx,
+            training_tx: tr_tx,
+            progress_tx: pr_tx,
+            cancel_flag: Default::default(),
+            download_tx: dl_tx,
+            download_progress_tx: dlp_tx,
+            download_cancel_flags: Default::default(),
+            server_config: Arc::new(ServerConfig::default()),
+            sglang_router: None,
+            ascend_config: None,
+            ascend_tts_backend: None,
+            response_store: Arc::new(RwLock::new(ResponseStore::default())),
+            responses_upstream: None,
+            active_responses: Arc::new(AtomicUsize::new(0)),
+            oasp_runtime: Arc::new(crate::handlers::oasp::OaspRuntime::default()),
+            cluster: None,
+            model_catalog: Arc::new(ModelCatalog::new()),
+            kdn_router: Arc::new(KdnRouter::new()),
+            topology_registry: topo.clone(),
+            ops: ops.clone(),
+        };
+
+        let api_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let api_acc = TcpListener::new(format!("127.0.0.1:{api_port}")).bind().await;
+        let api_task = tokio::spawn(async move {
+            Server::new(api_acc)
+                .serve(crate::router::build_router(state))
+                .await;
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = format!("http://127.0.0.1:{api_port}");
+        let vite_origin = "http://localhost:5173";
+
+        // 1. CORS OPTIONS preflight & GET across all Console endpoints!
+        for path in [
+            "/health",
+            "/metrics",
+            "/v1/models",
+            "/v1/cluster/nodes",
+            "/v1/ops/topology",
+            "/v1/ops/telemetry",
+            "/v1/ops/models",
+            "/v1/ops/incidents",
+        ] {
+            let preflight = client
+                .request(reqwest::Method::OPTIONS, format!("{base}{path}"))
+                .header("Origin", vite_origin)
+                .header("Access-Control-Request-Method", "POST")
+                .header("Access-Control-Request-Headers", "Authorization, Content-Type")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(preflight.status(), 204, "OPTIONS {path} must return 204");
+            assert_eq!(
+                preflight
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some(vite_origin)
+            );
+
+            let get_resp = client
+                .get(format!("{base}{path}"))
+                .header("Origin", vite_origin)
+                .send()
+                .await
+                .unwrap();
+            assert!(get_resp.status().is_success(), "GET {path} failed");
+            assert_eq!(
+                get_resp
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some(vite_origin)
+            );
+        }
+
+        // 2. Verify SSE flushing + heartbeat comments on all 3 streams!
+        for (path, expected_event) in [
+            ("/v1/ops/topology/stream?heartbeat_ms=120", "event: topology\n"),
+            ("/v1/ops/telemetry/stream?interval_ms=200&heartbeat_ms=120", "event: telemetry\n"),
+            ("/v1/ops/incidents/stream?heartbeat_ms=120", "event: incidents_snapshot\n"),
+        ] {
+            let resp = client
+                .get(format!("{base}{path}"))
+                .header("Origin", vite_origin)
+                .header("Accept", "text/event-stream")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 200);
+            let ct = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            assert!(ct.starts_with("text/event-stream"), "bad content-type on {path}: {ct}");
+            assert_eq!(
+                resp.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some(vite_origin)
+            );
+
+            let mut stream = resp.bytes_stream();
+            let mut acc = String::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                if let Ok(Some(Ok(chunk))) =
+                    tokio::time::timeout(Duration::from_millis(500), stream.next()).await
+                {
+                    acc.push_str(&String::from_utf8_lossy(&chunk));
+                    if acc.contains(expected_event) && acc.contains(": heartbeat ") {
+                        break;
+                    }
+                }
+            }
+            assert!(
+                acc.contains(expected_event),
+                "missing initial event on {path}; got: {acc}"
+            );
+            assert!(
+                acc.contains(": heartbeat "),
+                "missing SSE heartbeat comment on {path}; got: {acc}"
+            );
+        }
+
+        inf_task.abort();
+        api_task.abort();
     }
 }
