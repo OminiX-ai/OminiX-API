@@ -832,14 +832,24 @@ pub async fn responses_create(
                 crate::error::render_error(res, sc, &msg, "invalid_request_error");
                 return Ok(());
             }
+            let body_len_est = body.to_string().len() / 4;
+            let live_link = state
+                .topology_registry
+                .snapshot()
+                .await
+                .links
+                .into_iter()
+                .next()
+                .map(|l| crate::backend::KdnLinkTelemetry::from_inter_node_link(&l));
             let route_req = crate::backend::KdnRouteRequest {
                 model_id: model,
                 prefix_key: crate::cluster::extract_prefix_key_from_responses(&body),
                 preferred_replica_id: None,
                 strict_preferred: false,
-                estimated_prompt_tokens: None,
+                estimated_prompt_tokens: Some(body_len_est),
                 require_vision: body.to_string().contains("input_image")
                     || body.to_string().contains("image_url"),
+                link: live_link,
             };
             let lease = match state.kdn_router.select_and_lease(&route_req).await {
                 Ok(l) => l,

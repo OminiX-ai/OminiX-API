@@ -816,6 +816,7 @@ pub(super) async fn handle_task_submit(
                 strict_preferred: body.get("previous_response_id").is_some(),
                 estimated_prompt_tokens: None,
                 require_vision: modality_exec == "vlm",
+                link: None,
             };
             match st_exec.kdn_router.select_and_lease(&route_req).await {
                 Ok(lease) if lease.capabilities.supports_responses_api => {

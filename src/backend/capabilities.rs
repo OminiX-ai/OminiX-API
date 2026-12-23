@@ -415,6 +415,9 @@ pub struct BackendCapabilities {
     pub kv_capacity_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kdn_profile_id: Option<String>,
+    /// Optional `LMKDN-TCP-V1` data-plane socket address advertised by this replica (e.g. `10.0.0.2:19080`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kdn_tcp_addr: Option<String>,
     #[serde(default)]
     pub topology: ParallelTopology,
     #[serde(default = "default_max_slots")]
@@ -447,6 +450,7 @@ impl Default for BackendCapabilities {
             max_output_tokens: None,
             kv_capacity_tokens: None,
             kdn_profile_id: None,
+            kdn_tcp_addr: None,
             topology: ParallelTopology::default(),
             max_slots: 8,
         }
@@ -540,6 +544,15 @@ impl BackendCapabilities {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
 
+        let kdn_tcp_addr = val
+            .get("kdn_tcp_addr")
+            .or_else(|| val.get("lmkdn_tcp_addr"))
+            .or_else(|| val.get("kdn_addr"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
         let topology = ParallelTopology::from_health_json(val);
 
         let max_slots = val
@@ -585,6 +598,7 @@ impl BackendCapabilities {
             max_output_tokens,
             kv_capacity_tokens,
             kdn_profile_id,
+            kdn_tcp_addr,
             topology,
             max_slots,
         }

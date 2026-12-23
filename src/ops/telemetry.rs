@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-use crate::backend::{KdnReplicaSnapshot, KdnRouterMetrics};
+use crate::backend::{KdnDataPlaneMetrics, KdnReplicaSnapshot, KdnRouterMetrics};
 use crate::cluster::{ClusterPod, InterNodeLink, NodeLifecycleState};
 use crate::handlers::oasp::OaspRuntimeStats;
 use crate::state::AppState;
@@ -49,7 +49,9 @@ pub struct L3KdnLayer {
     pub total_kv_entries: usize,
     pub total_ram_entries: usize,
     pub total_disk_entries: usize,
+    pub total_l3_entries: usize,
     pub router_metrics: KdnRouterMetrics,
+    pub data_plane: KdnDataPlaneMetrics,
     pub cluster_prefix_affinity_hits: u64,
     pub cluster_requests_routed: u64,
 }
@@ -103,9 +105,11 @@ pub async fn collect_telemetry_snapshot(state: &AppState) -> TelemetrySnapshot {
         .collect();
 
     let (kdn_replicas, router_metrics) = state.kdn_router.snapshots().await;
+    let data_plane = state.kdn_router.data_plane_metrics();
     let total_kv_entries: usize = kdn_replicas.iter().map(|r| r.kv_entries).sum();
     let total_ram_entries: usize = kdn_replicas.iter().map(|r| r.kv_ram_entries).sum();
     let total_disk_entries: usize = kdn_replicas.iter().map(|r| r.kv_disk_entries).sum();
+    let total_l3_entries: usize = kdn_replicas.iter().map(|r| r.kv_l3_entries).sum();
 
     let cluster_metrics = match state.cluster.as_ref() {
         Some(c) => c.metrics_snapshot().await,
@@ -137,7 +141,9 @@ pub async fn collect_telemetry_snapshot(state: &AppState) -> TelemetrySnapshot {
             total_kv_entries,
             total_ram_entries,
             total_disk_entries,
+            total_l3_entries,
             router_metrics,
+            data_plane,
             cluster_prefix_affinity_hits: cluster_metrics.total_prefix_affinity_hits,
             cluster_requests_routed: cluster_metrics.total_requests_routed,
         },
@@ -292,6 +298,85 @@ pub fn render_prometheus(snap: &TelemetrySnapshot) -> String {
     out.push_str(&format!(
         "ominix_kdn_unhealthy_exclusions_total {}\n",
         snap.l3_kdn.router_metrics.total_unhealthy_exclusions
+    ));
+
+    let dp = &snap.l3_kdn.data_plane;
+    out.push_str("# HELP ominix_kdn_tier_hits_total LMKDN KV cache hits by tier (l1/l15/l2/l3).\n");
+    out.push_str("# TYPE ominix_kdn_tier_hits_total counter\n");
+    out.push_str(&format!("ominix_kdn_tier_hits_total{{tier=\"l1\"}} {}\n", dp.l1_hits_total));
+    out.push_str(&format!("ominix_kdn_tier_hits_total{{tier=\"l15\"}} {}\n", dp.l15_hits_total));
+    out.push_str(&format!("ominix_kdn_tier_hits_total{{tier=\"l2\"}} {}\n", dp.l2_hits_total));
+    out.push_str(&format!("ominix_kdn_tier_hits_total{{tier=\"l3\"}} {}\n", dp.l3_hits_total));
+    out.push_str("# HELP ominix_kdn_kv_misses_total LMKDN KV cache misses.\n");
+    out.push_str("# TYPE ominix_kdn_kv_misses_total counter\n");
+    out.push_str(&format!("ominix_kdn_kv_misses_total {}\n", dp.kv_misses_total));
+    out.push_str("# HELP ominix_kdn_chunks_transferred_total LMKDN001 chunks transferred over wire.\n");
+    out.push_str("# TYPE ominix_kdn_chunks_transferred_total counter\n");
+    out.push_str(&format!(
+        "ominix_kdn_chunks_transferred_total {}\n",
+        dp.kdn_chunks_transferred_total
+    ));
+    out.push_str("# HELP ominix_kdn_chunks_deduplicated_total LMKDN001 chunks skipped via probe_missing dedup.\n");
+    out.push_str("# TYPE ominix_kdn_chunks_deduplicated_total counter\n");
+    out.push_str(&format!(
+        "ominix_kdn_chunks_deduplicated_total {}\n",
+        dp.kdn_chunks_deduplicated_total
+    ));
+    out.push_str("# HELP ominix_kdn_wire_bytes_transferred_total Total LMKDN wire bytes transferred.\n");
+    out.push_str("# TYPE ominix_kdn_wire_bytes_transferred_total counter\n");
+    out.push_str(&format!(
+        "ominix_kdn_wire_bytes_transferred_total {}\n",
+        dp.kdn_wire_bytes_transferred_total
+    ));
+    out.push_str("# HELP ominix_kdn_compression_bytes_saved_total Wire bytes saved by LMKDN FP4/Int2/SWA compression.\n");
+    out.push_str("# TYPE ominix_kdn_compression_bytes_saved_total counter\n");
+    out.push_str(&format!(
+        "ominix_kdn_compression_bytes_saved_total {}\n",
+        dp.kdn_compression_bytes_saved_total
+    ));
+    out.push_str("# HELP ominix_kdn_prefill_offloads_total Prefill-as-a-Service offload decisions & outcomes.\n");
+    out.push_str("# TYPE ominix_kdn_prefill_offloads_total counter\n");
+    out.push_str(&format!(
+        "ominix_kdn_prefill_offloads_total{{outcome=\"decided\"}} {}\n",
+        dp.prefill_offload_decisions_total
+    ));
+    out.push_str(&format!(
+        "ominix_kdn_prefill_offloads_total{{outcome=\"succeeded\"}} {}\n",
+        dp.prefill_offloads_succeeded_total
+    ));
+    out.push_str(&format!(
+        "ominix_kdn_prefill_offloads_total{{outcome=\"fallback_colocated\"}} {}\n",
+        dp.prefill_fallbacks_colocated_total
+    ));
+    out.push_str(&format!(
+        "ominix_kdn_prefill_offloads_total{{outcome=\"local_edge\"}} {}\n",
+        dp.prefill_local_edge_decisions_total
+    ));
+    out.push_str("# HELP ominix_kdn_transfer_policy_total Selected LMKDN TransferPolicy counts.\n");
+    out.push_str("# TYPE ominix_kdn_transfer_policy_total counter\n");
+    out.push_str(&format!(
+        "ominix_kdn_transfer_policy_total{{policy=\"full_lossless\"}} {}\n",
+        dp.policy_full_lossless_total
+    ));
+    out.push_str(&format!(
+        "ominix_kdn_transfer_policy_total{{policy=\"elide_swa_tail_lossless\"}} {}\n",
+        dp.policy_elide_swa_tail_total
+    ));
+    out.push_str(&format!(
+        "ominix_kdn_transfer_policy_total{{policy=\"asymmetric_wan\"}} {}\n",
+        dp.policy_asymmetric_wan_total
+    ));
+    out.push_str("# HELP ominix_kdn_swa_recompute_hints_total SWA tail recompute handoff hints emitted.\n");
+    out.push_str("# TYPE ominix_kdn_swa_recompute_hints_total counter\n");
+    out.push_str(&format!(
+        "ominix_kdn_swa_recompute_hints_total {}\n",
+        dp.swa_recompute_hints_total
+    ));
+    out.push_str("# HELP ominix_kdn_swa_recompute_tokens_total Cumulative SWA tail tokens scheduled for local edge recompute.\n");
+    out.push_str("# TYPE ominix_kdn_swa_recompute_tokens_total counter\n");
+    out.push_str(&format!(
+        "ominix_kdn_swa_recompute_tokens_total {}\n",
+        dp.swa_recompute_tokens_total
     ));
 
     out.push_str("# HELP ominix_oasp_contexts_total Active OASP prefix contexts.\n");

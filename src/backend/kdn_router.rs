@@ -24,6 +24,10 @@ use super::capabilities::{
     ArchKind, BackendCapabilities, BackendRole, DiscoveredHealth, ParallelTopology,
 };
 use super::catalog::ModelCatalog;
+use super::kdn_prefill::{
+    KdnDataPlaneMetrics, KdnLinkTelemetry, KdnOrchestrationOutcome, KdnOrchestrationRequest,
+    KdnPrefillOrchestrator,
+};
 use super::traits::{
     BackendError, HttpOpenAiBackend, InferenceBackend, KvDirectorySnapshot, SglangBackendAdapter,
 };
@@ -51,6 +55,8 @@ pub struct KdnRouteRequest {
     pub strict_preferred: bool,
     pub estimated_prompt_tokens: Option<usize>,
     pub require_vision: bool,
+    /// Optional live inter-node link telemetry feeding `lmkdn::PrefillTransferPlan::decide`.
+    pub link: Option<KdnLinkTelemetry>,
 }
 
 /// RAII lease on a selected backend replica. Increments `active_slots` on acquire
@@ -101,9 +107,12 @@ pub struct KdnReplicaSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
     pub topology: ParallelTopology,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kdn_tcp_addr: Option<String>,
     pub kv_entries: usize,
     pub kv_ram_entries: usize,
     pub kv_disk_entries: usize,
+    pub kv_l3_entries: usize,
     pub kv_epoch: u64,
 }
 
@@ -146,9 +155,11 @@ struct RouterInner {
     metrics: KdnRouterMetrics,
 }
 
-/// Unified health-aware KV-directory router across Ascend, MLX, and CUDA/SGLang.
+/// Unified health-aware KV-directory router across Ascend, MLX, and CUDA/SGLang,
+/// integrated with the real [`lmkdn`] Prefill-as-a-Service orchestrator.
 pub struct KdnRouter {
     inner: RwLock<RouterInner>,
+    prefill: Arc<KdnPrefillOrchestrator>,
 }
 
 impl Default for KdnRouter {
@@ -165,7 +176,53 @@ impl KdnRouter {
                 prefix_owners: HashMap::new(),
                 metrics: KdnRouterMetrics::default(),
             }),
+            prefill: Arc::new(KdnPrefillOrchestrator::new()),
         }
+    }
+
+    pub fn prefill_orchestrator(&self) -> Arc<KdnPrefillOrchestrator> {
+        Arc::clone(&self.prefill)
+    }
+
+    pub fn data_plane_metrics(&self) -> KdnDataPlaneMetrics {
+        self.prefill.metrics_snapshot()
+    }
+
+    pub fn register_kdn_peer(&self, node_id: impl Into<String>, addr: std::net::SocketAddr) {
+        self.prefill.register_peer(node_id, addr);
+    }
+
+    /// Execute full `lmkdn` Prefill-as-a-Service orchestration (planner -> TCP KV push -> Edge Decode lease).
+    pub async fn orchestrate_prefill_and_lease(
+        &self,
+        req: KdnOrchestrationRequest,
+    ) -> Result<KdnOrchestrationOutcome, BackendError> {
+        self.prefill.orchestrate_prefill_to_edge(self, req).await
+    }
+
+    /// Export all healthy replicas' KV directories as canonical [`lmkdn::KvDirectorySnapshot`]s.
+    pub async fn kv_directory_snapshots_lmkdn(&self) -> Vec<lmkdn::KvDirectorySnapshot> {
+        let inner = self.inner.read().await;
+        let mut out = Vec::new();
+        for r in inner.replicas.values() {
+            if !r.healthy {
+                continue;
+            }
+            if let Some(ref dir) = r.kv_dir {
+                let model = r
+                    .discovered_model
+                    .clone()
+                    .or_else(|| r.backend.served_models().into_iter().next())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let profile = r
+                    .discovered_caps
+                    .kdn_profile_id
+                    .as_deref()
+                    .unwrap_or(lmkdn::DSV41_PROFILE_ID);
+                out.push(dir.to_lmkdn(&r.node_id, &r.replica_id, &model, profile));
+            }
+        }
+        out
     }
 
     /// Build from optional environment multi-upstream configuration:
@@ -306,6 +363,12 @@ impl KdnRouter {
 
     /// Register or replace a backend replica in the unified router.
     pub async fn register_backend(&self, backend: Arc<dyn InferenceBackend>) {
+        let caps = backend.capabilities();
+        if let Some(ref tcp_addr) = caps.kdn_tcp_addr {
+            if let Ok(sock) = tcp_addr.parse::<std::net::SocketAddr>() {
+                self.prefill.register_peer(backend.node_id(), sock);
+            }
+        }
         let mut inner = self.inner.write().await;
         Self::insert_locked(&mut inner, backend);
     }
@@ -415,6 +478,11 @@ impl KdnRouter {
                     rec.max_slots = health.max_slots.max(1);
                     rec.waiting_count = health.waiting_count;
                     if let Some(ref caps) = health.capabilities {
+                        if let Some(ref tcp_addr) = caps.kdn_tcp_addr {
+                            if let Ok(sock) = tcp_addr.parse::<std::net::SocketAddr>() {
+                                self.prefill.register_peer(&rec.node_id, sock);
+                            }
+                        }
                         rec.discovered_caps = caps.clone();
                     }
                     if let Some(ref mid) = health.discovered_model {
@@ -585,25 +653,37 @@ impl KdnRouter {
             })
             .collect();
 
-        // Prefill-as-a-Service role preference (PRD §1.3):
-        // When there is NO warm KV hit on any replica and the cold prompt is long (>= 8K tokens),
-        // prefer healthy `OriginPrefill` replicas if present.
+        // Prefill-as-a-Service role preference powered by real `lmkdn::PrefillTransferPlan::decide`:
+        // When there is NO warm KV hit on any replica and `PrefillTransferPlan` selects
+        // `OriginPrefillToEdge`, prefer healthy `OriginPrefill` replicas if present.
         let any_kv_warm = views.iter().any(|v| v.kv_warm_score > 0);
         let mut offloaded_to_origin = false;
-        if !any_kv_warm
-            && req.preferred_replica_id.is_none()
-            && req
-                .estimated_prompt_tokens
-                .is_some_and(|t| t >= PREFILL_OFFLOAD_COLD_TOKEN_THRESHOLD)
-        {
-            let origin_views: Vec<ReplicaRouteView> = views
-                .iter()
-                .filter(|v| inner.replicas[&v.replica_id].discovered_caps.role == BackendRole::OriginPrefill)
-                .cloned()
-                .collect();
-            if !origin_views.is_empty() {
-                views = origin_views;
-                offloaded_to_origin = true;
+        if !any_kv_warm && req.preferred_replica_id.is_none() {
+            if let Some(prompt_tokens) = req.estimated_prompt_tokens {
+                let link = req.link.clone().unwrap_or_default();
+                let (_, decision) = self.prefill.evaluate_plan(
+                    &req.model_id,
+                    None,
+                    prompt_tokens,
+                    0,
+                    &link,
+                );
+                if matches!(decision, lmkdn::PrefillOffloadDecision::OriginPrefillToEdge { .. })
+                    || prompt_tokens >= PREFILL_OFFLOAD_COLD_TOKEN_THRESHOLD
+                {
+                    let origin_views: Vec<ReplicaRouteView> = views
+                        .iter()
+                        .filter(|v| {
+                            inner.replicas[&v.replica_id].discovered_caps.role
+                                == BackendRole::OriginPrefill
+                        })
+                        .cloned()
+                        .collect();
+                    if !origin_views.is_empty() {
+                        views = origin_views;
+                        offloaded_to_origin = true;
+                    }
+                }
             }
         }
 
@@ -651,14 +731,118 @@ impl KdnRouter {
         inner.metrics.total_routed += 1;
         if kv_directory_hit {
             inner.metrics.total_kv_directory_hits += 1;
-        } else if selected.affinity_hit {
-            inner.metrics.total_hrw_affinity_hits += 1;
+            let hit_tier = req
+                .prefix_key
+                .as_deref()
+                .and_then(|k| {
+                    inner
+                        .replicas
+                        .get(&lease.replica_id)
+                        .and_then(|r| r.kv_dir.as_ref())
+                        .and_then(|d| d.entries.iter().find(|e| e.hash == k))
+                        .map(|e| e.tier.as_str())
+                })
+                .unwrap_or("l15");
+            self.prefill.record_directory_hit(hit_tier);
+        } else {
+            self.prefill.record_kv_miss();
+            if selected.affinity_hit {
+                inner.metrics.total_hrw_affinity_hits += 1;
+            }
         }
         if offloaded_to_origin {
             inner.metrics.total_origin_prefill_offloads += 1;
         }
 
         Ok(lease)
+    }
+
+    /// Lease a healthy, non-draining replica with explicit [`BackendRole`] (`OriginPrefill` or `EdgeDecode`).
+    async fn select_by_role(
+        &self,
+        req: &KdnRouteRequest,
+        role: BackendRole,
+    ) -> Result<KdnRouteLease, BackendError> {
+        let mut inner = self.inner.write().await;
+        let mut eligible_ids: Vec<String> = inner
+            .replicas
+            .values()
+            .filter(|r| {
+                r.backend.supports_model(&req.model_id)
+                    && r.healthy
+                    && !r.draining
+                    && r.discovered_caps.role == role
+            })
+            .map(|r| r.replica_id.clone())
+            .collect();
+        if eligible_ids.is_empty() {
+            return Err(BackendError::new(
+                503,
+                "role_unavailable",
+                format!(
+                    "no healthy {} replica available for '{}'",
+                    role.as_str(),
+                    req.model_id
+                ),
+            ));
+        }
+        if req.require_vision {
+            let vis: Vec<String> = eligible_ids
+                .iter()
+                .filter(|rid| inner.replicas[*rid].discovered_caps.vision)
+                .cloned()
+                .collect();
+            if !vis.is_empty() {
+                eligible_ids = vis;
+            }
+        }
+        eligible_ids.sort();
+        let views: Vec<ReplicaRouteView> = eligible_ids
+            .iter()
+            .map(|rid| {
+                let r = &inner.replicas[rid];
+                ReplicaRouteView {
+                    replica_id: r.replica_id.clone(),
+                    node_id: r.node_id.clone(),
+                    active_slots: r.active_slots.load(Ordering::Acquire).max(r.remote_active_slots),
+                    max_slots: r.max_slots.max(1),
+                    kv_warm_score: 0,
+                }
+            })
+            .collect();
+        let selected = select_replica_with_pin(&views, req.prefix_key.as_deref(), None, false)
+            .ok_or_else(|| BackendError::new(503, "role_unavailable", "no selectable role replica"))?;
+        let now = now_ms();
+        let rec = inner.replicas.get_mut(&selected.replica_id).ok_or_else(|| {
+            BackendError::new(503, "role_unavailable", "selected role replica disappeared")
+        })?;
+        rec.active_slots.fetch_add(1, Ordering::AcqRel);
+        rec.last_used_ms.store(now, Ordering::Release);
+        Ok(KdnRouteLease {
+            replica_id: rec.replica_id.clone(),
+            node_id: rec.node_id.clone(),
+            backend: Arc::clone(&rec.backend),
+            affinity_hit: selected.affinity_hit,
+            kv_directory_hit: false,
+            role: rec.discovered_caps.role,
+            capabilities: rec.discovered_caps.clone(),
+            active_slots: Arc::clone(&rec.active_slots),
+            last_used_ms: Arc::clone(&rec.last_used_ms),
+        })
+    }
+
+    pub async fn select_origin_prefill_lease(
+        &self,
+        req: &KdnRouteRequest,
+    ) -> Result<KdnRouteLease, BackendError> {
+        self.select_by_role(req, BackendRole::OriginPrefill).await
+    }
+
+    pub async fn select_edge_decode_lease(
+        &self,
+        req: &KdnRouteRequest,
+    ) -> Result<KdnRouteLease, BackendError> {
+        self.select_by_role(req, BackendRole::EdgeDecode).await
     }
 
     /// Retrieve a specific registered backend by `replica_id` (e.g., for OASP `ctx.pin`/`task.cancel`).
@@ -740,9 +924,11 @@ impl KdnRouter {
                     context_window: r.discovered_caps.context_window,
                     max_output_tokens: r.discovered_caps.max_output_tokens,
                     topology: r.discovered_caps.topology.clone(),
+                    kdn_tcp_addr: r.discovered_caps.kdn_tcp_addr.clone(),
                     kv_entries: r.kv_dir.as_ref().map(|d| d.count).unwrap_or(0),
                     kv_ram_entries: r.kv_dir.as_ref().map(|d| d.ram_entries).unwrap_or(0),
                     kv_disk_entries: r.kv_dir.as_ref().map(|d| d.disk_entries).unwrap_or(0),
+                    kv_l3_entries: r.kv_dir.as_ref().map(|d| d.l3_entries).unwrap_or(0),
                     kv_epoch: r.kv_dir.as_ref().map(|d| d.epoch).unwrap_or(0),
                 }
             })
@@ -753,9 +939,11 @@ impl KdnRouter {
 
     pub async fn snapshot_json(&self) -> Value {
         let (replicas, metrics) = self.snapshots().await;
+        let data_plane = self.data_plane_metrics();
         json!({
             "replicas": replicas,
             "metrics": metrics,
+            "data_plane": data_plane,
         })
     }
 }
@@ -970,5 +1158,326 @@ mod tests {
 
         h_a.abort();
         h_b.abort();
+    }
+
+    #[tokio::test]
+    async fn lmkdn_origin_prefill_tcp_transfer_edge_decode_dedup_and_prometheus_metrics() {
+        use crate::backend::kdn_prefill::build_test_dsv41_frame;
+        use lmkdn::{
+            KvObjectStore, KvProfile, MemoryObjectShield, PrefillOffloadDecision,
+            PrefixChainHasher, TcpKvServer, TcpTransportConfig, TieredKvStore, TieredStoreConfig,
+            TransferPolicy,
+        };
+
+        // 1. Start real `lmkdn::TieredKvStore` + `lmkdn::TcpKvServer` for Origin (910B) and Edge (Mac Studio).
+        let origin_dir = tempfile::tempdir().unwrap();
+        let edge_dir = tempfile::tempdir().unwrap();
+        let gateway_dir = tempfile::tempdir().unwrap();
+        let origin_shield = Arc::new(MemoryObjectShield::new("origin-l3-shield"));
+        let origin_store = Arc::new(
+            TieredKvStore::open(
+                TieredStoreConfig::new(8 * 1024 * 1024, Some(32 * 1024 * 1024)),
+                origin_dir.path(),
+                Some(origin_shield),
+            )
+            .unwrap(),
+        );
+        let edge_store = Arc::new(
+            TieredKvStore::open(
+                TieredStoreConfig::new(8 * 1024 * 1024, Some(32 * 1024 * 1024)),
+                edge_dir.path(),
+                None,
+            )
+            .unwrap(),
+        );
+        let gateway_store = Arc::new(
+            TieredKvStore::open(
+                TieredStoreConfig::new(8 * 1024 * 1024, Some(32 * 1024 * 1024)),
+                gateway_dir.path(),
+                None,
+            )
+            .unwrap(),
+        );
+
+        let model_id = "DeepSeek-V4.1-Flash-1214";
+        let profile = KvProfile::deepseek_v41_mla_c2();
+        let hasher =
+            PrefixChainHasher::new(model_id, &profile.profile_id, profile.block_tokens).unwrap();
+        let prompt_tokens: Vec<i32> = (0..512).collect();
+        let chunk_ids = hasher.hash_all_full_blocks(&prompt_tokens);
+        assert_eq!(chunk_ids.len(), 2);
+
+        // Populate Origin's TieredKvStore with real CRC32-protected LMKDN001 chunks (NVFP4 + Int2).
+        for &cid in &chunk_ids {
+            let frame = build_test_dsv41_frame(cid, model_id);
+            origin_store.put(&frame).unwrap();
+        }
+
+        let origin_tcp = TcpKvServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "bms-910b-01",
+            origin_store.clone(),
+            TcpTransportConfig::default(),
+        )
+        .unwrap();
+        let edge_tcp = TcpKvServer::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            "ms001",
+            edge_store.clone(),
+            TcpTransportConfig::default(),
+        )
+        .unwrap();
+
+        let origin_tcp_addr = origin_tcp.local_addr().to_string();
+        let edge_tcp_addr = edge_tcp.local_addr().to_string();
+
+        // 2. Register OriginPrefill + EdgeDecode HTTP backends in `KdnRouter` with their KDN TCP endpoints.
+        let healthy_origin = Arc::new(AtomicBool::new(true));
+        let healthy_edge = Arc::new(AtomicBool::new(true));
+        let (url_origin, h_o) = spawn_mock_backend_server(
+            healthy_origin,
+            true,
+            "origin_prefill",
+            None,
+            model_id,
+        )
+        .await;
+        let (url_edge, h_e) = spawn_mock_backend_server(
+            healthy_edge,
+            true,
+            "edge_decode",
+            None,
+            model_id,
+        )
+        .await;
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let kdn = Arc::new(KdnRouter::new());
+        kdn.prefill_orchestrator()
+            .attach_tiered_store(gateway_store.clone());
+
+        let mut origin_caps = BackendCapabilities::default();
+        origin_caps.role = BackendRole::OriginPrefill;
+        origin_caps.kdn_tcp_addr = Some(origin_tcp_addr.clone());
+
+        let mut edge_caps = BackendCapabilities::default();
+        edge_caps.role = BackendRole::EdgeDecode;
+        edge_caps.kdn_tcp_addr = Some(edge_tcp_addr.clone());
+
+        kdn.register_backend(Arc::new(
+            HttpOpenAiBackend::new(
+                "origin-910b-1",
+                "bms-910b-01",
+                url_origin,
+                None,
+                vec![model_id.into()],
+                false,
+                origin_caps,
+                client.clone(),
+            )
+            .with_kdn_tcp_addr(origin_tcp_addr),
+        ))
+        .await;
+        kdn.register_backend(Arc::new(
+            HttpOpenAiBackend::new(
+                "edge-mlx-1",
+                "ms001",
+                url_edge,
+                None,
+                vec![model_id.into()],
+                false,
+                edge_caps,
+                client.clone(),
+            )
+            .with_kdn_tcp_addr(edge_tcp_addr),
+        ))
+        .await;
+        kdn.refresh_all_health_and_kv(None).await;
+
+        // 3. Verify `lmkdn::PrefillTransferPlan::decide` across all 3 link tiers + short prompt.
+        let orch = kdn.prefill_orchestrator();
+        let (_, short_dec) = orch.evaluate_plan(model_id, None, 4_096, 0, &KdnLinkTelemetry::default());
+        assert!(matches!(short_dec, PrefillOffloadDecision::LocalEdge { .. }));
+
+        let (_, rdma_dec) = orch.evaluate_plan(
+            model_id,
+            None,
+            65_536,
+            0,
+            &KdnLinkTelemetry {
+                link_bandwidth_mbps: 40_000.0,
+                link_rtt_ms: 0.2,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            rdma_dec,
+            PrefillOffloadDecision::OriginPrefillToEdge {
+                policy: TransferPolicy::FullLossless,
+                swa_hint: None,
+                ..
+            }
+        ));
+
+        let (_, wan_dec) = orch.evaluate_plan(
+            model_id,
+            None,
+            65_536,
+            0,
+            &KdnLinkTelemetry {
+                link_bandwidth_mbps: 900.0,
+                link_rtt_ms: 15.0,
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            wan_dec,
+            PrefillOffloadDecision::OriginPrefillToEdge {
+                policy: TransferPolicy::AsymmetricWan,
+                swa_hint: Some(_),
+                ..
+            }
+        ));
+
+        // 4. First cold 64K request over 10GbE LAN -> OriginPrefill pulls from Origin TCP server,
+        //    pushes CRC32-verified LMKDN001 chunks to Edge TCP server, attaches SwaRecomputeHint(128),
+        //    and hands off seamlessly to EdgeDecode!
+        assert!(!edge_store.contains(&chunk_ids[0]));
+        let outcome1 = kdn
+            .orchestrate_prefill_and_lease(KdnOrchestrationRequest {
+                route: KdnRouteRequest {
+                    model_id: model_id.into(),
+                    prefix_key: Some("repo-64k-context".into()),
+                    estimated_prompt_tokens: Some(65_536),
+                    ..Default::default()
+                },
+                total_prompt_tokens: 65_536,
+                cached_edge_tokens: 0,
+                prompt_token_ids: Some(prompt_tokens.clone()),
+                explicit_chunk_ids: None,
+                link: Some(KdnLinkTelemetry {
+                    link_bandwidth_mbps: 9_400.0,
+                    link_rtt_ms: 1.0,
+                    ..Default::default()
+                }),
+                prefill_http_body: None,
+            })
+            .await
+            .unwrap();
+
+        assert!(!outcome1.used_fallback);
+        assert_eq!(outcome1.origin_replica_id.as_deref(), Some("origin-910b-1"));
+        assert_eq!(outcome1.decode_lease.replica_id, "edge-mlx-1");
+        assert_eq!(outcome1.decode_lease.role, BackendRole::EdgeDecode);
+        assert_eq!(outcome1.transfer_policy, Some(TransferPolicy::ElideSwaTailLossless));
+        assert_eq!(outcome1.swa_hint.as_ref().unwrap().swa_tail_tokens, 128);
+        let rep1 = outcome1.push_report.as_ref().unwrap();
+        assert_eq!(rep1.transferred_chunks, 2);
+        assert_eq!(rep1.deduplicated_chunks, 0);
+        assert!(rep1.total_wire_bytes > 0);
+        assert!(edge_store.contains(&chunk_ids[0]));
+        assert!(edge_store.contains(&chunk_ids[1]));
+        drop(outcome1);
+
+        // 5. Second identical request -> 100% probe_missing deduplication (0 wire bytes sent)!
+        let outcome2 = kdn
+            .orchestrate_prefill_and_lease(KdnOrchestrationRequest {
+                route: KdnRouteRequest {
+                    model_id: model_id.into(),
+                    prefix_key: Some("repo-64k-context".into()),
+                    estimated_prompt_tokens: Some(65_536),
+                    ..Default::default()
+                },
+                total_prompt_tokens: 65_536,
+                cached_edge_tokens: 0,
+                prompt_token_ids: Some(prompt_tokens),
+                explicit_chunk_ids: None,
+                link: None,
+                prefill_http_body: None,
+            })
+            .await
+            .unwrap();
+        assert!(!outcome2.used_fallback);
+        let rep2 = outcome2.push_report.as_ref().unwrap();
+        assert_eq!(rep2.transferred_chunks, 0);
+        assert_eq!(rep2.deduplicated_chunks, 2);
+        assert_eq!(rep2.total_wire_bytes, 0);
+        drop(outcome2);
+
+        // 6. Verify L3 KDN data-plane metrics & Prometheus `/metrics` rendering!
+        let dp = kdn.data_plane_metrics();
+        assert_eq!(dp.prefill_offloads_succeeded_total, 2);
+        assert_eq!(dp.policy_elide_swa_tail_total, 2);
+        assert_eq!(dp.swa_recompute_hints_total, 2);
+        assert_eq!(dp.swa_recompute_tokens_total, 256);
+        assert_eq!(dp.kdn_chunks_transferred_total, 2);
+        assert_eq!(dp.kdn_chunks_deduplicated_total, 2);
+        assert!(dp.kdn_wire_bytes_transferred_total > 0);
+        assert!(dp.kdn_compression_bytes_saved_total > 0);
+        assert!(dp.l15_hits_total >= 2);
+        assert_eq!(dp.local_tiered_store.as_ref().unwrap().l15_objects, 2);
+
+        // Build AppState and verify `GET /metrics` contains real L3 KDN Prometheus counters!
+        let (inf_tx, _) = tokio::sync::mpsc::channel(1);
+        let (tr_tx, _) = tokio::sync::mpsc::channel(1);
+        let (pr_tx, _) = tokio::sync::broadcast::channel(1);
+        let (dl_tx, _) = tokio::sync::mpsc::channel(1);
+        let (dlp_tx, _) = tokio::sync::broadcast::channel(1);
+        let state = crate::state::AppState {
+            inference_tx: inf_tx,
+            training_tx: tr_tx,
+            progress_tx: pr_tx,
+            cancel_flag: Default::default(),
+            download_tx: dl_tx,
+            download_progress_tx: dlp_tx,
+            download_cancel_flags: Default::default(),
+            server_config: Arc::new(crate::server_config::ServerConfig::default()),
+            sglang_router: None,
+            ascend_config: None,
+            ascend_tts_backend: None,
+            response_store: Arc::new(tokio::sync::RwLock::new(crate::types::ResponseStore::default())),
+            responses_upstream: None,
+            active_responses: Arc::new(AtomicUsize::new(0)),
+            oasp_runtime: Arc::new(crate::handlers::oasp::OaspRuntime::default()),
+            cluster: None,
+            model_catalog: Arc::new(ModelCatalog::new()),
+            kdn_router: Arc::clone(&kdn),
+            topology_registry: Arc::new(crate::cluster::ClusterTopologyRegistry::default()),
+            ops: Arc::new(crate::ops::OpsEngine::default()),
+        };
+        let snap = crate::ops::collect_telemetry_snapshot(&state).await;
+        let prom = crate::ops::render_prometheus(&snap);
+        assert!(prom.contains("ominix_kdn_wire_bytes_transferred_total"));
+        assert!(prom.contains("ominix_kdn_compression_bytes_saved_total"));
+        assert!(prom.contains("ominix_kdn_swa_recompute_hints_total 2"));
+        assert!(prom.contains("ominix_kdn_tier_hits_total{tier=\"l15\"}"));
+        assert!(prom.contains("ominix_kdn_transfer_policy_total{policy=\"elide_swa_tail_lossless\"} 2"));
+
+        // 7. Safe fallback test: missing chunk ID triggers automatic fallback without failing the request!
+        let missing_cid = lmkdn::ChunkId(lmkdn::sha256_bytes(b"definitely-missing-chunk"));
+        let fallback_out = kdn
+            .orchestrate_prefill_and_lease(KdnOrchestrationRequest {
+                route: KdnRouteRequest {
+                    model_id: model_id.into(),
+                    estimated_prompt_tokens: Some(65_536),
+                    ..Default::default()
+                },
+                total_prompt_tokens: 65_536,
+                cached_edge_tokens: 0,
+                prompt_token_ids: None,
+                explicit_chunk_ids: Some(vec![missing_cid]),
+                link: None,
+                prefill_http_body: None,
+            })
+            .await
+            .unwrap();
+        assert!(fallback_out.used_fallback);
+        assert_eq!(fallback_out.decode_lease.replica_id, "edge-mlx-1");
+        assert_eq!(kdn.data_plane_metrics().prefill_fallbacks_colocated_total, 1);
+
+        origin_tcp.shutdown();
+        edge_tcp.shutdown();
+        h_o.abort();
+        h_e.abort();
     }
 }

@@ -23,23 +23,35 @@ use super::capabilities::{
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Single prefix-cache entry reported by `/v1/oasp/kv/directory` (aligned with `lmkdn`).
+/// Single prefix-cache entry reported by `/v1/oasp/kv/directory` (aligned with `lmkdn::KvDirectoryEntry`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KvDirectoryEntry {
     pub hash: String,
     pub tokens: usize,
     pub tier: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub wire_bytes: u64,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub last_hit_unix_ms: u64,
 }
 
-/// Snapshot of a backend replica's warm KV prefix directory (`/v1/oasp/kv/directory`).
+/// Snapshot of a backend replica's warm KV prefix directory (`/v1/oasp/kv/directory`),
+/// interoperable with [`lmkdn::KvDirectorySnapshot`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KvDirectorySnapshot {
     pub epoch: u64,
     pub count: usize,
     pub ram_entries: usize,
     pub disk_entries: usize,
+    pub l3_entries: usize,
     pub max_tokens: usize,
-    /// `kv_hash -> warm_score` (`tokens * 2 + tier_bonus`, where L1.5 RAM > L2 NVMe).
+    /// `kv_hash -> warm_score` (`tokens * 2 + tier_bonus`, where L1/L1.5 RAM > L2 NVMe > L3).
     #[serde(default)]
     pub entry_scores: HashMap<String, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -48,11 +60,17 @@ pub struct KvDirectorySnapshot {
 
 impl KvDirectorySnapshot {
     pub fn from_json(val: &Value) -> Self {
+        // Fast path: if payload conforms to official `lmkdn::KvDirectorySnapshot`, parse directly.
+        if let Ok(lmkdn_snap) = serde_json::from_value::<lmkdn::KvDirectorySnapshot>(val.clone()) {
+            return Self::from_lmkdn(&lmkdn_snap);
+        }
+
         let epoch = val.get("epoch").and_then(Value::as_u64).unwrap_or(0);
         let mut entry_scores = HashMap::new();
         let mut entries = Vec::new();
         let mut ram_entries = 0usize;
         let mut disk_entries = 0usize;
+        let mut l3_entries = 0usize;
         let mut max_tokens = 0usize;
 
         if let Some(arr) = val.get("entries").and_then(Value::as_array) {
@@ -64,15 +82,23 @@ impl KvDirectorySnapshot {
                 else {
                     continue;
                 };
-                let toks = e.get("tokens").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let toks = e
+                    .get("tokens")
+                    .or_else(|| e.get("prefix_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
                 let tier = e
                     .get("tier")
                     .and_then(Value::as_str)
                     .unwrap_or("l2")
                     .to_string();
-                let tier_bonus = if tier == "l15" || tier == "l1.5" || tier == "l1" {
+                let tier_low = tier.to_ascii_lowercase();
+                let tier_bonus = if tier_low.contains("l1") || tier_low.contains("ram") || tier_low.contains("hbm") {
                     ram_entries += 1;
                     1u64
+                } else if tier_low.contains("l3") || tier_low.contains("s3") || tier_low.contains("object") {
+                    l3_entries += 1;
+                    0u64
                 } else {
                     disk_entries += 1;
                     0u64
@@ -83,6 +109,11 @@ impl KvDirectorySnapshot {
                     hash: h.to_string(),
                     tokens: toks,
                     tier,
+                    model_id: e.get("model_id").and_then(Value::as_str).map(str::to_string),
+                    profile_id: e.get("profile_id").and_then(Value::as_str).map(str::to_string),
+                    wire_bytes: e.get("wire_bytes").and_then(Value::as_u64).unwrap_or(0),
+                    pinned: e.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+                    last_hit_unix_ms: e.get("last_hit_unix_ms").and_then(Value::as_u64).unwrap_or(0),
                 });
             }
         }
@@ -97,8 +128,105 @@ impl KvDirectorySnapshot {
             count,
             ram_entries,
             disk_entries,
+            l3_entries,
             max_tokens,
             entry_scores,
+            entries,
+        }
+    }
+
+    /// Convert an official [`lmkdn::KvDirectorySnapshot`] into the router's indexed directory view.
+    pub fn from_lmkdn(snap: &lmkdn::KvDirectorySnapshot) -> Self {
+        let mut entry_scores = HashMap::with_capacity(snap.entries.len());
+        let mut entries = Vec::with_capacity(snap.entries.len());
+        let mut ram_entries = 0usize;
+        let mut disk_entries = 0usize;
+        let mut l3_entries = 0usize;
+        let mut max_tokens = 0usize;
+
+        for e in &snap.entries {
+            let hash = e.chunk_id.to_hex();
+            let tier_low = e.tier.to_ascii_lowercase();
+            let tier_bonus = if tier_low.contains("l1") || tier_low.contains("ram") || tier_low.contains("hbm") {
+                ram_entries += 1;
+                1u64
+            } else if tier_low.contains("l3") || tier_low.contains("s3") || tier_low.contains("object") {
+                l3_entries += 1;
+                0u64
+            } else {
+                disk_entries += 1;
+                0u64
+            };
+            max_tokens = max_tokens.max(e.prefix_tokens);
+            entry_scores.insert(
+                hash.clone(),
+                (e.prefix_tokens as u64).saturating_mul(2) + tier_bonus,
+            );
+            entries.push(KvDirectoryEntry {
+                hash,
+                tokens: e.prefix_tokens,
+                tier: e.tier.clone(),
+                model_id: Some(e.model_id.clone()),
+                profile_id: Some(e.profile_id.clone()),
+                wire_bytes: e.wire_bytes,
+                pinned: e.pinned,
+                last_hit_unix_ms: e.last_hit_unix_ms,
+            });
+        }
+
+        Self {
+            epoch: snap.epoch,
+            count: entries.len(),
+            ram_entries,
+            disk_entries,
+            l3_entries,
+            max_tokens,
+            entry_scores,
+            entries,
+        }
+    }
+
+    /// Export this directory snapshot as a canonical [`lmkdn::KvDirectorySnapshot`].
+    pub fn to_lmkdn(
+        &self,
+        node_id: impl Into<String>,
+        replica_id: impl Into<String>,
+        default_model: &str,
+        default_profile: &str,
+    ) -> lmkdn::KvDirectorySnapshot {
+        let generated_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let entries = self
+            .entries
+            .iter()
+            .map(|e| {
+                let chunk_id = lmkdn::ChunkId::from_hex(&e.hash)
+                    .unwrap_or_else(|_| lmkdn::ChunkId(lmkdn::sha256_bytes(e.hash.as_bytes())));
+                lmkdn::KvDirectoryEntry {
+                    chunk_id,
+                    model_id: e
+                        .model_id
+                        .clone()
+                        .unwrap_or_else(|| default_model.to_string()),
+                    profile_id: e
+                        .profile_id
+                        .clone()
+                        .unwrap_or_else(|| default_profile.to_string()),
+                    prefix_tokens: e.tokens,
+                    wire_bytes: e.wire_bytes,
+                    tier: e.tier.clone(),
+                    pinned: e.pinned,
+                    last_hit_unix_ms: e.last_hit_unix_ms,
+                }
+            })
+            .collect();
+        lmkdn::KvDirectorySnapshot {
+            node_id: node_id.into(),
+            replica_id: replica_id.into(),
+            epoch: self.epoch,
+            generated_unix_ms,
             entries,
         }
     }
@@ -256,17 +384,33 @@ impl HttpOpenAiBackend {
         self.token.as_deref()
     }
 
+    /// Attach a known `LMKDN-TCP-V1` data-plane socket address (e.g. `127.0.0.1:19080`).
+    pub fn with_kdn_tcp_addr(self, addr: impl Into<String>) -> Self {
+        if let Ok(mut guard) = self.caps.write() {
+            guard.kdn_tcp_addr = Some(addr.into());
+        }
+        self
+    }
+
     fn update_discovered(&self, model_id: Option<String>, new_caps: BackendCapabilities) {
         if let Ok(mut guard) = self.caps.write() {
             let prev_ctx = guard.context_window;
             let prev_out = guard.max_output_tokens;
             let prev_vision = guard.vision;
+            let prev_kdn_tcp = guard.kdn_tcp_addr.clone();
+            let prev_role = guard.role;
             *guard = new_caps;
             if guard.context_window.is_none() {
                 guard.context_window = prev_ctx;
             }
             if guard.max_output_tokens.is_none() {
                 guard.max_output_tokens = prev_out;
+            }
+            if guard.kdn_tcp_addr.is_none() {
+                guard.kdn_tcp_addr = prev_kdn_tcp;
+            }
+            if guard.role == BackendRole::Colocated && prev_role != BackendRole::Colocated {
+                guard.role = prev_role;
             }
             if prev_vision {
                 guard.vision = true;
@@ -390,7 +534,7 @@ impl InferenceBackend for HttpOpenAiBackend {
                 waiting_count,
                 latency_ms: disc.latency_ms,
                 discovered_model: disc.model_id,
-                capabilities: Some(disc.capabilities),
+                capabilities: Some(self.capabilities()),
                 detail: None,
             }
         })
@@ -654,6 +798,7 @@ impl InferenceBackend for SglangBackendAdapter {
             max_output_tokens: None,
             kv_capacity_tokens: None,
             kdn_profile_id: None,
+            kdn_tcp_addr: None,
             topology: Default::default(),
             max_slots: 16,
         }
@@ -857,6 +1002,7 @@ impl InferenceBackend for LocalMlxBackend {
             max_output_tokens: None,
             kv_capacity_tokens: None,
             kdn_profile_id: None,
+            kdn_tcp_addr: None,
             topology: Default::default(),
             max_slots: 1,
         }

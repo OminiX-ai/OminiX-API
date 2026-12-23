@@ -213,22 +213,23 @@ pub async fn chat_completions(
             let require_vision = raw_bytes.windows(9).any(|w| w == b"image_url")
                 || raw_bytes.windows(11).any(|w| w == b"input_image")
                 || raw_bytes.windows(7).any(|w| w == b"file_id");
+            let estimated_tokens = raw_bytes.len() / 4;
+            let live_link = state
+                .topology_registry
+                .snapshot()
+                .await
+                .links
+                .into_iter()
+                .next()
+                .map(|l| crate::backend::KdnLinkTelemetry::from_inter_node_link(&l));
             let route_req = crate::backend::KdnRouteRequest {
                 model_id: model_name.clone(),
                 prefix_key,
                 preferred_replica_id: None,
                 strict_preferred: false,
-                estimated_prompt_tokens: Some(raw_bytes.len() / 4),
+                estimated_prompt_tokens: Some(estimated_tokens),
                 require_vision,
-            };
-            let lease = match state.kdn_router.select_and_lease(&route_req).await {
-                Ok(l) => l,
-                Err(err) => {
-                    let sc = salvo::http::StatusCode::from_u16(err.status)
-                        .unwrap_or(salvo::http::StatusCode::SERVICE_UNAVAILABLE);
-                    crate::error::render_error(res, sc, &err.message, &err.code);
-                    return Ok(());
-                }
+                link: live_link.clone(),
             };
             let prepared_bytes =
                 match crate::handlers::files::prepare_deepseek_chat_bytes(raw_bytes).await {
@@ -240,6 +241,38 @@ pub async fn chat_completions(
                         return Ok(());
                     }
                 };
+            let orch_out = match state
+                .kdn_router
+                .orchestrate_prefill_and_lease(crate::backend::KdnOrchestrationRequest {
+                    route: route_req,
+                    total_prompt_tokens: estimated_tokens,
+                    cached_edge_tokens: 0,
+                    prompt_token_ids: None,
+                    explicit_chunk_ids: None,
+                    link: live_link,
+                    prefill_http_body: Some(prepared_bytes.clone()),
+                })
+                .await
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    let sc = salvo::http::StatusCode::from_u16(err.status)
+                        .unwrap_or(salvo::http::StatusCode::SERVICE_UNAVAILABLE);
+                    crate::error::render_error(res, sc, &err.message, &err.code);
+                    return Ok(());
+                }
+            };
+            if let Some(policy) = orch_out.transfer_policy {
+                if let Ok(hv) = format!("{policy:?}").parse() {
+                    res.headers_mut().insert("x-ominix-kdn-policy", hv);
+                }
+            }
+            if let Some(ref hint) = orch_out.swa_hint {
+                if let Ok(hv) = hint.swa_tail_tokens.to_string().parse() {
+                    res.headers_mut().insert("x-ominix-kdn-swa-tail", hv);
+                }
+            }
+            let lease = orch_out.decode_lease;
             let accept_hdr = req
                 .headers()
                 .get(salvo::http::header::ACCEPT)

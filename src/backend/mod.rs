@@ -3,20 +3,30 @@
 
 pub mod capabilities;
 pub mod catalog;
+pub mod kdn_prefill;
 pub mod kdn_router;
 pub mod traits;
 
+#[allow(unused_imports)]
 pub use capabilities::{
     ArchKind, BackendCapabilities, BackendRole, DiscoveredHealth, LatencyClass, ModelModality,
     ParallelTopology, extract_model_capabilities_from_models_json, probe_backend_health,
     probe_backend_models,
 };
+#[allow(unused_imports)]
 pub use catalog::{
     CoLocationBudget, ModelCatalog, ModelCatalogEntry, ModelLifecycleState,
 };
+#[allow(unused_imports)]
+pub use kdn_prefill::{
+    KdnDataPlaneMetrics, KdnLinkTelemetry, KdnOrchestrationOutcome, KdnOrchestrationRequest,
+    KdnPrefillOrchestrator, resolve_kv_profile,
+};
+#[allow(unused_imports)]
 pub use kdn_router::{
     KdnReplicaSnapshot, KdnRouteLease, KdnRouteRequest, KdnRouter, KdnRouterMetrics,
 };
+#[allow(unused_imports)]
 pub use traits::{
     BackendChatResponse, BackendError, BackendHealth, BoxFuture, HttpOpenAiBackend,
     InferenceBackend, KvDirectoryEntry, KvDirectorySnapshot, LocalMlxBackend, SglangBackendAdapter,

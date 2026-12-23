@@ -571,6 +571,7 @@ async fn warm_via_kdn_upstream_or_local(
             strict_preferred: body.get("previous_response_id").is_some(),
             estimated_prompt_tokens: None,
             require_vision: false,
+            link: None,
         };
         if let Ok(lease) = state.kdn_router.select_and_lease(&route_req).await {
             if lease.capabilities.supports_responses_api {
