@@ -1,3 +1,4 @@
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use salvo::prelude::*;
@@ -12,7 +13,74 @@ use super::helpers::{get_state, send_and_wait};
 /// Timeout for image generation (can be slow depending on model)
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(600); // 10 minutes
 
-/// POST /v1/images/generations - Image generation
+/// Shared HTTP client for proxying to external `qwen-image21-daemon`
+fn qwen_image21_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .build()
+            .expect("failed to build reqwest client for qwen-image21 upstream")
+    })
+}
+
+/// Shared short-timeout HTTP client for probing `qwen-image21-daemon` `/health`
+fn qwen_image21_health_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_millis(1500))
+            .build()
+            .expect("failed to build reqwest health client for qwen-image21")
+    })
+}
+
+/// Return configured `QWEN_IMAGE21_UPSTREAM_URL` (trimmed, no trailing slash), if set.
+pub fn qwen_image21_upstream_url() -> Option<String> {
+    std::env::var("QWEN_IMAGE21_UPSTREAM_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Probe `qwen-image21-daemon` `/health`. Returns `Some((ready, world))` if reachable.
+pub async fn probe_qwen_image21_health(base_url: &str) -> Option<(bool, usize)> {
+    let url = format!("{base_url}/health");
+    let resp = qwen_image21_health_client().get(&url).send().await.ok()?;
+    let val: serde_json::Value = resp.json().await.ok()?;
+    let ready = val.get("ready").and_then(|v| v.as_bool()).unwrap_or(false);
+    let world = val.get("world").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+    Some((ready, world))
+}
+
+fn should_route_to_qwen_image21(model: Option<&str>, has_local_image_model: bool) -> bool {
+    match model.map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref m) if !m.is_empty() => {
+            m.starts_with("qwen-image-2.1")
+                || m.starts_with("qwen-image21")
+                || m.starts_with("qwen_image_2.1")
+                || m.starts_with("qwen_image21")
+        }
+        _ => !has_local_image_model,
+    }
+}
+
+fn prepare_qwen_image21_payload(mut val: serde_json::Value) -> serde_json::Value {
+    if let Some(obj) = val.as_object_mut() {
+        let missing_size = match obj.get("size") {
+            None => true,
+            Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+            _ => false,
+        };
+        if missing_size {
+            obj.insert("size".to_string(), serde_json::json!("1024x1024"));
+        }
+    }
+    val
+}
+
+/// POST /v1/images/generations (and POST /images/generations) - Image generation
 #[handler]
 pub async fn images_generations(
     req: &mut Request,
@@ -22,13 +90,67 @@ pub async fn images_generations(
     let state = get_state(depot)?;
 
     // Use larger body size limit for image uploads (10MB for img2img)
-    let request: ImageGenerationRequest = req
-        .parse_json_with_max_size(10 * 1024 * 1024)
+    let raw = req
+        .payload_with_max_size(10 * 1024 * 1024)
         .await
         .map_err(|e| {
-            tracing::error!("Failed to parse request: {}", e);
+            tracing::error!("Failed to read image request body: {}", e);
             StatusError::bad_request()
         })?;
+
+    if let Some(base_url) = qwen_image21_upstream_url() {
+        let val: serde_json::Value = serde_json::from_slice(raw).map_err(|e| {
+            tracing::error!("Failed to parse image request JSON: {}", e);
+            StatusError::bad_request()
+        })?;
+        let req_model = val.get("model").and_then(|v| v.as_str());
+        let has_local_image = std::env::var("IMAGE_MODEL")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+
+        if should_route_to_qwen_image21(req_model, has_local_image) {
+            let payload = prepare_qwen_image21_payload(val);
+            let url = format!("{base_url}/v1/images/generations");
+            match qwen_image21_client().post(&url).json(&payload).send().await {
+                Ok(up_resp) => {
+                    let status = salvo::http::StatusCode::from_u16(up_resp.status().as_u16())
+                        .unwrap_or(salvo::http::StatusCode::BAD_GATEWAY);
+                    match up_resp.text().await {
+                        Ok(body) => {
+                            res.status_code(status);
+                            res.render(salvo::writing::Text::Json(body));
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            tracing::error!("Failed reading qwen-image21 upstream body: {}", e);
+                            render_error(
+                                res,
+                                salvo::http::StatusCode::BAD_GATEWAY,
+                                &format!("Failed reading qwen-image21 upstream response: {e}"),
+                                "upstream_error",
+                            );
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::error!("Failed contacting qwen-image21 upstream {}: {}", url, e);
+                    render_error(
+                        res,
+                        salvo::http::StatusCode::SERVICE_UNAVAILABLE,
+                        &format!("qwen-image21 upstream unavailable: {e}"),
+                        "upstream_unavailable",
+                    );
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    let request: ImageGenerationRequest = serde_json::from_slice(raw).map_err(|e| {
+        tracing::error!("Failed to parse request: {}", e);
+        StatusError::bad_request()
+    })?;
 
     let response = send_and_wait(
         &state.inference_tx,
@@ -213,5 +335,29 @@ pub async fn quantize_model(req: &mut Request, res: &mut Response) {
                 "internal_error",
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_qwen_image21_aliases_and_fallback() {
+        assert!(should_route_to_qwen_image21(Some("qwen-image-2.1-turbo"), true));
+        assert!(should_route_to_qwen_image21(Some("Qwen-Image-2.1"), true));
+        assert!(should_route_to_qwen_image21(Some("qwen-image21"), true));
+        assert!(!should_route_to_qwen_image21(Some("flux"), true));
+        assert!(!should_route_to_qwen_image21(None, true));
+        assert!(should_route_to_qwen_image21(None, false));
+    }
+
+    #[test]
+    fn defaults_size_to_1024_only_when_missing() {
+        let missing = prepare_qwen_image21_payload(serde_json::json!({"prompt": "hi"}));
+        assert_eq!(missing["size"], "1024x1024");
+
+        let explicit = prepare_qwen_image21_payload(serde_json::json!({"prompt": "hi", "size": "768x1024"}));
+        assert_eq!(explicit["size"], "768x1024");
     }
 }

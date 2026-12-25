@@ -229,6 +229,7 @@ pub fn build_router(state: AppState) -> Router {
                 .hoop(bearer_auth_hoop)
                 .push(Router::with_path("models").get(handlers::health::list_models))
                 .push(Router::with_path("chat/completions").post(handlers::chat::chat_completions))
+                .push(Router::with_path("images/generations").post(handlers::image::images_generations))
                 .push(
                     Router::with_path("responses")
                         .push(
