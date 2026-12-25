@@ -398,8 +398,31 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
             data.push(serde_json::json!({
                 "id": id, "object": "model", "created": now,
                 "owned_by": "local", "type": "image",
-                "endpoints": ["/v1/images/generations"]
+                "endpoints": ["/v1/images/generations", "/images/generations"]
             }));
+        }
+    }
+    if let Some(base_url) = crate::handlers::image::qwen_image21_upstream_url() {
+        if let Some((ready, world)) = crate::handlers::image::probe_qwen_image21_health(&base_url).await {
+            let id = "qwen-image-2.1-turbo";
+            if !seen_ids.contains_key(id) {
+                seen_ids.insert(id.to_string(), data.len());
+                data.push(serde_json::json!({
+                    "id": id,
+                    "name": id,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "ominix-cluster",
+                    "type": "image",
+                    "state": if ready { "loaded" } else { "loading" },
+                    "aliases": ["qwen-image-2.1", "Qwen-Image-2.1-Turbo"],
+                    "world": world,
+                    "backend": "qwen-image21-mlx",
+                    "input_modalities": ["text"],
+                    "output_modalities": ["image"],
+                    "endpoints": ["/v1/images/generations", "/images/generations"]
+                }));
+            }
         }
     }
     if let Some(ref id) = status.vlm {
