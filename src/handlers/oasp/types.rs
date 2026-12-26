@@ -309,6 +309,8 @@ pub struct ContextRecord {
     pub pinned_until_ms: Option<u64>,
     pub created_at_ms: u64,
     pub children: Vec<String>,
+    /// Engine-materialized or gateway-tracked semantic boundary anchors for this context.
+    pub anchors: Vec<Value>,
 }
 
 #[allow(dead_code)]

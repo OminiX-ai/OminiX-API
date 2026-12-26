@@ -315,6 +315,15 @@ pub fn build_router(state: AppState) -> Router {
                 )
                 .push(Router::with_path("oasp/ws").get(handlers::oasp::oasp_ws))
                 .push(Router::with_path("oasp/state").get(handlers::health::oasp_state))
+                .push(Router::with_path("oasp/anchors").get(handlers::oasp::oasp_anchors_http))
+                .push(
+                    Router::with_path("oasp/anchor/prefetch")
+                        .post(handlers::oasp::oasp_anchor_prefetch_http),
+                )
+                .push(
+                    Router::with_path("oasp/anchor/drop")
+                        .post(handlers::oasp::oasp_anchor_drop_http),
+                )
                 .push(
                     Router::with_path("ascend")
                         .push(Router::with_path("cluster").get(handlers::ascend_cluster::ascend_cluster_status))

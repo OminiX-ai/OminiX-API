@@ -245,6 +245,7 @@ async fn consume_upstream_sse_events(
                             pinned_until_ms: None,
                             created_at_ms: now_ms(),
                             children: Vec::new(),
+                            anchors: Vec::new(),
                         },
                     );
                     Some(cid)
@@ -448,6 +449,7 @@ async fn consume_upstream_sse_events(
                             pinned_until_ms: None,
                             created_at_ms: now_ms(),
                             children: Vec::new(),
+                            anchors: Vec::new(),
                         },
                     );
                     Some(cid)
@@ -655,6 +657,7 @@ pub(super) async fn run_local_oasp_task(
                         pinned_until_ms: None,
                         created_at_ms: now_ms(),
                         children: Vec::new(),
+                        anchors: Vec::new(),
                     },
                 );
                 Some(cid)

@@ -21,8 +21,9 @@ pub(super) async fn handle_ctx_inspect(
     req_id: Value,
     out_tx: &mpsc::UnboundedSender<String>,
 ) {
-    let ctx_id = params.get("ctx_id").and_then(Value::as_str).unwrap_or("");
-    let rec = state.oasp_runtime.contexts.read().await.get(ctx_id).cloned();
+    let raw_ctx_id = params.get("ctx_id").and_then(Value::as_str).unwrap_or("");
+    let ctx_id = state.oasp_runtime.resolve_ctx_id(raw_ctx_id).await;
+    let rec = state.oasp_runtime.contexts.read().await.get(&ctx_id).cloned();
     let msg = match rec {
         Some(r) => {
             if !principal.can_access(&r.owner_principal, &r.shared_with) {
@@ -46,6 +47,7 @@ pub(super) async fn handle_ctx_inspect(
                         "pinned_until_ms": r.pinned_until_ms,
                         "children_count": r.children.len(),
                         "created_at_ms": r.created_at_ms,
+                        "anchors": r.anchors,
                     }),
                 )
             }
@@ -110,11 +112,6 @@ pub(super) async fn handle_ctx_pin(
                 tokio::spawn(async move {
                     let _ = ascend.pin_engine_ctx(&key, ttl_ms).await;
                 });
-            }
-            // Passthrough native physical KV pin to OASP-native backends (e.g. dsv41-ascend-serve).
-            if let Some(ascend) = state.ascend_cluster.as_ref() {
-                let key = anchor_id.as_deref().unwrap_or(ctx_id);
-                ascend.unpin_engine_ctx(key, false).await;
             }
             if let Some(backend) = state.kdn_router.get_backend(&replica_id).await {
                 if backend.capabilities().supports_kv_pin {
@@ -403,10 +400,16 @@ pub(super) async fn handle_ctx_fork(
         }
     }
 
-    let parent_ctx_id = params
+    let raw_parent = params
         .get("parent_ctx_id")
+        .or_else(|| params.get("anchor_id"))
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let parent_ctx_id = match raw_parent {
+        Some(p) => Some(state.oasp_runtime.resolve_ctx_id(&p).await),
+        None => None,
+    };
     let parent_rec = if let Some(ref pid) = parent_ctx_id {
         let found = state.oasp_runtime.contexts.read().await.get(pid).cloned();
         match found {
@@ -461,7 +464,10 @@ pub(super) async fn handle_ctx_fork(
         body["previous_response_id"] = json!(prev_anchor);
     }
     if let Some(bounds) = params.get("semantic_boundaries") {
-        body["x_ominix_cache"] = json!({"semantic_boundaries": bounds});
+        body["x_ominix_cache"]["semantic_boundaries"] = bounds.clone();
+    }
+    if let Some(auto) = params.get("semantic_auto") {
+        body["x_ominix_cache"]["semantic_auto"] = auto.clone();
     }
     if let Some(ttl) = pin_ttl_ms {
         body["x_ominix_cache"]["pin_ttl_ms"] = json!(ttl);
@@ -581,6 +587,46 @@ pub(super) async fn handle_ctx_fork(
             .register_ctx_pin(ctx_id.clone(), replica_id.clone(), until)
             .await;
     }
+    let mut anchors: Vec<Value> = semantic_cp
+        .get("anchors")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if anchors.is_empty() {
+        if let Some(bounds) = params.get("semantic_boundaries").and_then(Value::as_array) {
+            for b in bounds {
+                if let Some(bid) = b
+                    .get("boundary_id")
+                    .or_else(|| b.get("anchor_id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    let pos = b
+                        .get("token_offset")
+                        .or_else(|| b.get("prefix_token_estimate"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(token_count)
+                        .min(token_count);
+                    anchors.push(json!({
+                        "boundary_id": bid,
+                        "ctx_id": ctx_id,
+                        "token_pos": pos,
+                        "aligned_tokens": pos,
+                        "kind": b.get("kind").cloned().unwrap_or(Value::Null),
+                        "tier": b.get("tier").cloned().unwrap_or_else(|| json!(tier)),
+                        "has_state": b.get("keep_state").and_then(Value::as_bool).unwrap_or(true),
+                        "auto_detected": false,
+                    }));
+                }
+            }
+        }
+    } else {
+        for a in &mut anchors {
+            if let Some(obj) = a.as_object_mut() {
+                obj.insert("ctx_id".to_string(), json!(ctx_id));
+            }
+        }
+    }
     let rec = ContextRecord {
         ctx_id: ctx_id.clone(),
         parent_ctx_id: parent_ctx_id.clone(),
@@ -594,6 +640,7 @@ pub(super) async fn handle_ctx_fork(
         pinned_until_ms,
         created_at_ms: now_ms(),
         children: Vec::new(),
+        anchors: anchors.clone(),
     };
     {
         let mut contexts = state.oasp_runtime.contexts.write().await;
@@ -604,6 +651,10 @@ pub(super) async fn handle_ctx_fork(
         }
         contexts.insert(ctx_id.clone(), rec);
     }
+    state
+        .oasp_runtime
+        .register_anchors(&ctx_id, &anchors)
+        .await;
 
     let mut out = json!({
         "ctx_id": ctx_id,
@@ -616,6 +667,7 @@ pub(super) async fn handle_ctx_fork(
         "replica_id": replica_id,
         "pinned_until_ms": pinned_until_ms,
         "deduplicated": false,
+        "anchors": anchors,
     });
     if !semantic_cp.is_null() {
         out["semantic_checkpoint"] = semantic_cp;
@@ -750,4 +802,270 @@ fn extract_fork_response(
         .cloned()
         .unwrap_or(Value::Null);
     Ok((aid, in_tok, cached, tier, cp))
+}
+
+/// Generic `ctx.anchors` RPC: list semantic boundary anchors visible to `principal`
+/// (optionally filtered by `ctx_id`), combining gateway records with live native engine anchors.
+pub(super) async fn handle_ctx_anchors(
+    state: &AppState,
+    principal: &PrincipalContext,
+    params: &Value,
+    req_id: Value,
+    out_tx: &mpsc::UnboundedSender<String>,
+) {
+    let filter_ctx = params
+        .get("ctx_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let mut anchors: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    {
+        let contexts = state.oasp_runtime.contexts.read().await;
+        for rec in contexts.values() {
+            if !principal.can_access(&rec.owner_principal, &rec.shared_with) {
+                continue;
+            }
+            if let Some(fc) = filter_ctx {
+                if rec.ctx_id != fc {
+                    continue;
+                }
+            }
+            for a in &rec.anchors {
+                if let Some(bid) = a.get("boundary_id").and_then(Value::as_str) {
+                    if seen.insert(bid.to_string()) {
+                        anchors.push(a.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ascend) = state.ascend_cluster.as_ref() {
+        for a in ascend.list_engine_anchors(filter_ctx).await {
+            if let Some(bid) = a.get("boundary_id").and_then(Value::as_str) {
+                if seen.insert(bid.to_string()) {
+                    anchors.push(a);
+                }
+            }
+        }
+    }
+    let _ = out_tx.send(rpc_ok(req_id, json!({ "anchors": anchors })));
+}
+
+/// Generic `ctx.anchor.prefetch` RPC: promote a semantic anchor from L2/L1.5 back to L1 device KV.
+pub(super) async fn handle_ctx_anchor_prefetch(
+    state: &AppState,
+    principal: &PrincipalContext,
+    params: &Value,
+    req_id: Value,
+    out_tx: &mpsc::UnboundedSender<String>,
+) {
+    let t0 = std::time::Instant::now();
+    let boundary_id = params
+        .get("boundary_id")
+        .or_else(|| params.get("anchor_id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let raw_ctx_id = params
+        .get("ctx_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let pin_ttl_ms = params.get("pin_ttl_ms").and_then(Value::as_u64);
+
+    let resolved_cid = if let Some(ref cid) = raw_ctx_id {
+        Some(state.oasp_runtime.resolve_ctx_id(cid).await)
+    } else if let Some(ref bid) = boundary_id {
+        state.oasp_runtime.anchor_index.read().await.get(bid).cloned()
+    } else {
+        None
+    };
+
+    if let Some(ref cid) = resolved_cid {
+        if let Some(rec) = state.oasp_runtime.contexts.read().await.get(cid) {
+            if !principal.can_access(&rec.owner_principal, &rec.shared_with) {
+                let _ = out_tx.send(rpc_err(
+                    req_id,
+                    OaspErrorCode::PermissionDenied,
+                    format!("permission denied for ctx_id '{cid}'"),
+                    None,
+                ));
+                return;
+            }
+        }
+    }
+
+    if let Some(ascend) = state.ascend_cluster.as_ref() {
+        let engine_cid = match resolved_cid.as_deref() {
+            Some(cid) => {
+                let aid = state
+                    .oasp_runtime
+                    .contexts
+                    .read()
+                    .await
+                    .get(cid)
+                    .and_then(|r| r.anchor_id.clone());
+                aid.or_else(|| Some(cid.to_string()))
+            }
+            None => None,
+        };
+        if let Some(mut val) = ascend
+            .prefetch_engine_anchor(boundary_id.as_deref(), engine_cid.as_deref(), pin_ttl_ms)
+            .await
+        {
+            if let Some(ref cid) = resolved_cid {
+                val["ctx_id"] = json!(cid);
+            }
+            let _ = out_tx.send(rpc_ok(req_id, val));
+            return;
+        }
+    }
+
+    let _ = out_tx.send(rpc_ok(
+        req_id,
+        json!({
+            "ok": resolved_cid.is_some(),
+            "boundary_id": boundary_id,
+            "ctx_id": resolved_cid,
+            "hydrated_chunks": 0,
+            "hydrated_tokens": 0,
+            "tier": if resolved_cid.is_some() { "l1" } else { "cold" },
+            "elapsed_ms": t0.elapsed().as_millis() as u64,
+        }),
+    ));
+}
+
+/// Generic `ctx.anchor.drop` RPC: drop (and optionally unpin) a semantic boundary anchor.
+pub(super) async fn handle_ctx_anchor_drop(
+    state: &AppState,
+    principal: &PrincipalContext,
+    params: &Value,
+    req_id: Value,
+    out_tx: &mpsc::UnboundedSender<String>,
+) {
+    let boundary_id = params
+        .get("boundary_id")
+        .or_else(|| params.get("anchor_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let unpin = params
+        .get("unpin")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let owner_cid = state.oasp_runtime.anchor_index.read().await.get(&boundary_id).cloned();
+    if let Some(ref cid) = owner_cid {
+        if let Some(rec) = state.oasp_runtime.contexts.read().await.get(cid) {
+            if !principal.can_access(&rec.owner_principal, &rec.shared_with) {
+                let _ = out_tx.send(rpc_err(
+                    req_id,
+                    OaspErrorCode::PermissionDenied,
+                    format!("permission denied for boundary_id '{boundary_id}'"),
+                    None,
+                ));
+                return;
+            }
+        }
+    }
+
+    let mut deleted = state
+        .oasp_runtime
+        .anchor_index
+        .write()
+        .await
+        .remove(&boundary_id)
+        .is_some();
+    if let Some(ref cid) = owner_cid {
+        if let Some(rec) = state.oasp_runtime.contexts.write().await.get_mut(cid) {
+            rec.anchors
+                .retain(|a| a.get("boundary_id").and_then(Value::as_str) != Some(boundary_id.as_str()));
+        }
+    }
+    if let Some(ascend) = state.ascend_cluster.as_ref() {
+        if ascend.drop_engine_anchor(&boundary_id, unpin).await {
+            deleted = true;
+        }
+    }
+    let _ = out_tx.send(rpc_ok(
+        req_id,
+        json!({
+            "ok": true,
+            "deleted": deleted,
+            "boundary_id": boundary_id,
+        }),
+    ));
+}
+
+/// HTTP `GET /v1/oasp/anchors[?ctx_id=...]` — list registered semantic boundary anchors.
+#[salvo::handler]
+pub async fn oasp_anchors_http(
+    req: &mut salvo::Request,
+    depot: &mut salvo::Depot,
+    res: &mut salvo::Response,
+) -> Result<(), salvo::http::StatusError> {
+    let state = crate::handlers::helpers::get_state(depot)?;
+    let ctx_id = req.query::<String>("ctx_id");
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let params = match ctx_id {
+        Some(c) => json!({ "ctx_id": c }),
+        None => json!({}),
+    };
+    handle_ctx_anchors(state, &PrincipalContext::local_default(), &params, json!(1), &tx).await;
+    if let Some(raw) = rx.recv().await {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            res.render(salvo::writing::Json(
+                v.get("result").cloned().unwrap_or(json!({"anchors": []})),
+            ));
+            return Ok(());
+        }
+    }
+    res.render(salvo::writing::Json(json!({"anchors": []})));
+    Ok(())
+}
+
+/// HTTP `POST /v1/oasp/anchor/prefetch` — promote a semantic anchor from L2/L1.5 into L1 device KV.
+#[salvo::handler]
+pub async fn oasp_anchor_prefetch_http(
+    req: &mut salvo::Request,
+    depot: &mut salvo::Depot,
+    res: &mut salvo::Response,
+) -> Result<(), salvo::http::StatusError> {
+    let state = crate::handlers::helpers::get_state(depot)?;
+    let body: Value = req.parse_json().await.unwrap_or_else(|_| json!({}));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    handle_ctx_anchor_prefetch(state, &PrincipalContext::local_default(), &body, json!(1), &tx).await;
+    if let Some(raw) = rx.recv().await {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            res.render(salvo::writing::Json(
+                v.get("result").cloned().unwrap_or(v),
+            ));
+            return Ok(());
+        }
+    }
+    res.render(salvo::writing::Json(json!({"ok": false})));
+    Ok(())
+}
+
+/// HTTP `POST /v1/oasp/anchor/drop` — drop (and optionally unpin) a semantic anchor.
+#[salvo::handler]
+pub async fn oasp_anchor_drop_http(
+    req: &mut salvo::Request,
+    depot: &mut salvo::Depot,
+    res: &mut salvo::Response,
+) -> Result<(), salvo::http::StatusError> {
+    let state = crate::handlers::helpers::get_state(depot)?;
+    let body: Value = req.parse_json().await.unwrap_or_else(|_| json!({}));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    handle_ctx_anchor_drop(state, &PrincipalContext::local_default(), &body, json!(1), &tx).await;
+    if let Some(raw) = rx.recv().await {
+        if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+            res.render(salvo::writing::Json(
+                v.get("result").cloned().unwrap_or(v),
+            ));
+            return Ok(());
+        }
+    }
+    res.render(salvo::writing::Json(json!({"ok": false})));
+    Ok(())
 }
