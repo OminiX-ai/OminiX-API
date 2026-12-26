@@ -1347,6 +1347,108 @@ impl AscendClusterRouter {
         any_ok
     }
 
+    /// List semantic anchors directly from native OASP Ascend engines (`GET /v1/oasp/anchors`).
+    pub async fn list_engine_anchors(&self, ctx_id: Option<&str>) -> Vec<Value> {
+        if self.backend != AscendBackendKind::OminiXDs4fAscend {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for replica in &self.replicas {
+            let url = match ctx_id {
+                Some(cid) => format!("{}/v1/oasp/anchors?ctx_id={cid}", replica.api_root()),
+                None => format!("{}/v1/oasp/anchors", replica.api_root()),
+            };
+            let req = self.apply_auth(self.client.get(url).timeout(Duration::from_secs(5)));
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(v) = resp.json::<Value>().await {
+                        if let Some(arr) = v.get("anchors").and_then(Value::as_array) {
+                            out.extend(arr.iter().cloned());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Forward `POST /v1/oasp/anchor/prefetch` to native OASP Ascend engines.
+    pub async fn prefetch_engine_anchor(
+        &self,
+        boundary_id: Option<&str>,
+        ctx_id: Option<&str>,
+        pin_ttl_ms: Option<u64>,
+    ) -> Option<Value> {
+        if self.backend != AscendBackendKind::OminiXDs4fAscend {
+            return None;
+        }
+        let mut payload = json!({});
+        if let Some(bid) = boundary_id {
+            payload["boundary_id"] = json!(bid);
+        }
+        if let Some(cid) = ctx_id {
+            let mapped = self
+                .lookup_engine_ctx(cid)
+                .await
+                .map(|(_, ecid)| ecid)
+                .unwrap_or_else(|| cid.to_string());
+            payload["ctx_id"] = json!(mapped);
+        }
+        if let Some(ttl) = pin_ttl_ms {
+            payload["pin_ttl_ms"] = json!(ttl);
+        }
+        for replica in &self.replicas {
+            let url = format!("{}/v1/oasp/anchor/prefetch", replica.api_root());
+            let req = self.apply_auth(
+                self.client
+                    .post(url)
+                    .header(CONTENT_TYPE, "application/json")
+                    .timeout(Duration::from_secs(30))
+                    .json(&payload),
+            );
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Forward `POST /v1/oasp/anchor/drop` to native OASP Ascend engines.
+    pub async fn drop_engine_anchor(&self, boundary_id: &str, unpin: bool) -> bool {
+        if self.backend != AscendBackendKind::OminiXDs4fAscend {
+            return false;
+        }
+        let payload = json!({
+            "boundary_id": boundary_id,
+            "unpin": unpin,
+        });
+        let mut any_deleted = false;
+        for replica in &self.replicas {
+            let url = format!("{}/v1/oasp/anchor/drop", replica.api_root());
+            let req = self.apply_auth(
+                self.client
+                    .post(url)
+                    .header(CONTENT_TYPE, "application/json")
+                    .timeout(Duration::from_secs(5))
+                    .json(&payload),
+            );
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        if val.get("deleted").and_then(Value::as_bool).unwrap_or(false) {
+                            any_deleted = true;
+                        }
+                    }
+                }
+            }
+        }
+        any_deleted
+    }
+
     /// Prefix warmup for OASP `ctx.fork(warm="eager")`.
     /// - On `OminiX-ds4f-ascend`: calls native prefill-only `POST /v1/oasp/warm` (`max_tokens=0`,
     ///   exact `chat_template_kwargs`, optional native HBM KV pin, zero wasted decode step).
@@ -1364,7 +1466,8 @@ impl AscendClusterRouter {
         tools: Option<&[Tool]>,
         chat_template_kwargs: Option<&Value>,
         pin_ttl_ms: Option<u64>,
-    ) -> Option<(u64, u64, Option<String>)> {
+        x_ominix_cache: Option<&Value>,
+    ) -> Option<(u64, u64, Option<String>, Option<Value>)> {
         let replica = self.replicas.get(replica_idx)?;
         if messages.is_empty() {
             return None;
@@ -1396,6 +1499,9 @@ impl AscendClusterRouter {
             if let Some(ttl) = pin_ttl_ms {
                 payload["pin_ttl_ms"] = json!(ttl);
             }
+            if let Some(xc) = x_ominix_cache {
+                payload["x_ominix_cache"] = xc.clone();
+            }
             let url = format!("{}/v1/oasp/warm", replica.api_root());
             let req = self.apply_auth(
                 self.client
@@ -1415,7 +1521,8 @@ impl AscendClusterRouter {
                 .get("ctx_id")
                 .and_then(Value::as_str)
                 .map(String::from);
-            return Some((prompt_tokens, cached_tokens, ctx_out));
+            let cp_out = val.get("semantic_checkpoint").cloned();
+            return Some((prompt_tokens, cached_tokens, ctx_out, cp_out));
         }
 
         let mut payload = json!({
@@ -1450,7 +1557,7 @@ impl AscendClusterRouter {
             .pointer("/usage/prompt_tokens_details/cached_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        Some((prompt_tokens, cached_tokens, None))
+        Some((prompt_tokens, cached_tokens, None, None))
     }
 
     /// Native OASP `ctx.fork` implementation backed by `ResponseStore` + native `OminiX-ds4f-ascend`
@@ -1532,6 +1639,7 @@ impl AscendClusterRouter {
             .unwrap_or(0);
 
         let mut warmed_engine_ctx: Option<String> = None;
+        let mut engine_semantic_cp: Option<Value> = None;
         let (token_count, cached_tokens, tier) = if warm == "none" {
             (est_tokens, prev_est.min(est_tokens), "cold".to_string())
         } else if warm == "eager" && !messages.is_empty() {
@@ -1546,11 +1654,13 @@ impl AscendClusterRouter {
                     tools.as_deref(),
                     chat_template_kwargs.as_ref(),
                     pin_ttl_ms,
+                    body.get("x_ominix_cache"),
                 )
                 .await
             {
-                Some((pt, ct, ecid)) => {
+                Some((pt, ct, ecid, ecp)) => {
                     warmed_engine_ctx = ecid;
+                    engine_semantic_cp = ecp;
                     (pt, ct, "l1".to_string())
                 }
                 None => (est_tokens, prev_est.min(est_tokens), "l1".to_string()),
@@ -1584,7 +1694,9 @@ impl AscendClusterRouter {
             }
         }
 
-        let cp = select_semantic_checkpoint(body, token_count as u32, cached_tokens as u32)
+        let cp = engine_semantic_cp
+            .filter(|v| v.is_object())
+            .or_else(|| select_semantic_checkpoint(body, token_count as u32, cached_tokens as u32))
             .unwrap_or(Value::Null);
 
         Ok((
@@ -1627,7 +1739,8 @@ impl AscendClusterRouter {
                     st.pin(&resp_id, ttl);
                 }
             }
-            if let Some((_, _, Some(ecid))) = self
+            let mut engine_cp: Option<Value> = None;
+            if let Some((_, _, ecid, ecp)) = self
                 .warm_prefix_on_replica(
                     prepared.replica_idx,
                     &prepared.model,
@@ -1638,11 +1751,15 @@ impl AscendClusterRouter {
                     prepared.tools.as_deref(),
                     prepared.chat_payload.get("chat_template_kwargs"),
                     prepared.pin_ttl_ms,
+                    body.get("x_ominix_cache"),
                 )
                 .await
             {
-                self.bind_engine_ctx(&resp_id, prepared.replica_idx, ecid)
-                    .await;
+                if let Some(id) = ecid {
+                    self.bind_engine_ctx(&resp_id, prepared.replica_idx, id)
+                        .await;
+                }
+                engine_cp = ecp;
             }
             let mut usage = json!({
                 "input_tokens": est,
@@ -1652,7 +1769,10 @@ impl AscendClusterRouter {
                 "output_tokens_details": {"reasoning_tokens": 0},
                 "kv_tier": "l1",
             });
-            if let Some(cp) = select_semantic_checkpoint(body, est, cached) {
+            if let Some(cp) = engine_cp
+                .filter(|v| v.is_object())
+                .or_else(|| select_semantic_checkpoint(body, est, cached))
+            {
                 usage["semantic_checkpoint"] = cp;
             }
             return Ok((
@@ -1883,6 +2003,9 @@ impl AscendClusterRouter {
             if let Some(sched) = body.get("x_ominix_schedule") {
                 native_payload["x_ominix_schedule"] = sched.clone();
             }
+            if let Some(xc) = body.get("x_ominix_cache") {
+                native_payload["x_ominix_cache"] = xc.clone();
+            }
             native_payload["pin_on_tool_calls_ttl_ms"] = json!(60_000u64);
             if let Some(ttl) = prepared.pin_ttl_ms {
                 native_payload["pin_ttl_ms"] = json!(ttl);
@@ -1913,6 +2036,9 @@ impl AscendClusterRouter {
                     fallback["task_id"] = json!(task_id);
                     if let Some(sched) = body.get("x_ominix_schedule") {
                         fallback["x_ominix_schedule"] = sched.clone();
+                    }
+                    if let Some(xc) = body.get("x_ominix_cache") {
+                        fallback["x_ominix_cache"] = xc.clone();
                     }
                     fallback["pin_on_tool_calls_ttl_ms"] = json!(60_000u64);
                     if let Some(ttl) = prepared.pin_ttl_ms {
@@ -2249,11 +2375,23 @@ impl AscendClusterRouter {
             },
             "kv_tier": kv_tier,
         });
-        if let Some(cp) =
+        if let Some(engine_cp) = usage_val
+            .as_ref()
+            .and_then(|u| u.get("semantic_checkpoint"))
+            .filter(|v| v.is_object())
+            .cloned()
+        {
+            usage_out["semantic_checkpoint"] = engine_cp;
+        } else if let Some(cp) =
             select_semantic_checkpoint(&body, input_tokens as u32, cached_tokens as u32)
         {
             usage_out["semantic_checkpoint"] = cp;
         }
+        let task_anchors: Vec<Value> = usage_out
+            .pointer("/semantic_checkpoint/anchors")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
 
         // Persist ResponseAnchor + child ContextRecord for zero-retransmission continuation!
         let output_ctx_id = if cache_write && status == "completed" {
@@ -2308,8 +2446,14 @@ impl AscendClusterRouter {
                     pinned_until_ms: None,
                     created_at_ms: now_ms(),
                     children: Vec::new(),
+                    anchors: task_anchors.clone(),
                 },
             );
+            drop(contexts);
+            state
+                .oasp_runtime
+                .register_anchors(&cid, &task_anchors)
+                .await;
             Some(cid)
         } else {
             None

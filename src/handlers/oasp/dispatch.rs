@@ -12,8 +12,8 @@ use crate::backend::ModelModality;
 use crate::state::AppState;
 
 use super::ctx::{
-    handle_ctx_drop, handle_ctx_fork, handle_ctx_hint, handle_ctx_inspect, handle_ctx_pin,
-    handle_ctx_unpin,
+    handle_ctx_anchor_drop, handle_ctx_anchor_prefetch, handle_ctx_anchors, handle_ctx_drop,
+    handle_ctx_fork, handle_ctx_hint, handle_ctx_inspect, handle_ctx_pin, handle_ctx_unpin,
 };
 use super::group::{
     handle_group_cancel, handle_group_create, handle_group_seal, handle_group_status,
@@ -100,6 +100,25 @@ pub async fn handle_oasp_frame(
             tokio::spawn(async move {
                 handle_ctx_drop(st, prin, params, req_id, tx).await;
             });
+        }
+
+        "ctx.anchors" => {
+            handle_ctx_anchors(state, principal, &params, id.unwrap_or(Value::Null), out_tx).await;
+        }
+
+        "ctx.anchor.prefetch" => {
+            let req_id = id.unwrap_or(Value::Null);
+            let st = state.clone();
+            let prin = principal.clone();
+            let tx = out_tx.clone();
+            tokio::spawn(async move {
+                handle_ctx_anchor_prefetch(&st, &prin, &params, req_id, &tx).await;
+            });
+        }
+
+        "ctx.anchor.drop" => {
+            handle_ctx_anchor_drop(state, principal, &params, id.unwrap_or(Value::Null), out_tx)
+                .await;
         }
 
         "group.create" => {

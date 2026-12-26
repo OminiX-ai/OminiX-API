@@ -25,6 +25,10 @@ ggml = []
 ascend-tts-ffi = []
 
 [dependencies]
+# Canonical OASP/1.0-draft wire protocol & SDK types (zero-fork parity)
+oasp-sdk = { path = "../../oasp-sdk-rs" }
+# Wide-Area KV-Cache Delivery Network (LMKDN) SDK
+lmkdn = { path = "../../LMKDN" }
 # HTTP Server
 salvo = { version = "0.81.0", default-features = false, features = [
     "affix-state", "cors", "server", "http1", "http2", "websocket", "sse"

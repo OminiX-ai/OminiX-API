@@ -868,5 +868,57 @@ async fn oasp_sdk_rs_client_end_to_end_wire_parity() {
     let dropped = client.ctx_drop(&forked.ctx_id, true).await.unwrap();
     assert!(dropped.deleted);
 
+    // 7. Generic OASP semantic boundaries + anchor RPC lifecycle (ctx.fork -> ctx.anchors -> prefetch -> drop)
+    let sem_fork = client
+        .ctx_fork(oasp_sdk::CtxForkParams {
+            model: Some("DeepSeek-V4.1-Flash".into()),
+            warm: Some(WarmMode::None),
+            semantic_boundaries: Some(vec![
+                oasp_sdk::SemanticBoundary::immutable_prefix("repo_base_v1", 2048),
+                oasp_sdk::SemanticBoundary::branch_point("plan_branch_1", 2560),
+            ]),
+            semantic_auto: Some(oasp_sdk::SemanticAutoConfig::default_agentic()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(sem_fork.anchors.len(), 2);
+    let listed = client.ctx_anchors(Some(&sem_fork.ctx_id)).await.unwrap();
+    assert_eq!(listed.anchors.len(), 2);
+    assert_eq!(listed.anchors[0].boundary_id, "repo_base_v1");
+
+    // Forking directly by boundary_id (`parent_ctx_id: "repo_base_v1"`) resolves to the owning ctx!
+    let child_by_anchor = client
+        .ctx_fork(oasp_sdk::CtxForkParams {
+            parent_ctx_id: Some("repo_base_v1".into()),
+            warm: Some(WarmMode::None),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        child_by_anchor.parent_ctx_id.as_deref(),
+        Some(sem_fork.ctx_id.as_str())
+    );
+
+    let prefetched = client
+        .ctx_anchor_prefetch(oasp_sdk::CtxAnchorPrefetchParams {
+            boundary_id: Some("repo_base_v1".into()),
+            target_tier: Some(oasp_sdk::KvTier::L1),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(prefetched.ok);
+
+    let dropped_anchor = client
+        .ctx_anchor_drop(oasp_sdk::CtxAnchorDropParams {
+            boundary_id: "repo_base_v1".into(),
+            unpin: true,
+        })
+        .await
+        .unwrap();
+    assert!(dropped_anchor.ok && dropped_anchor.deleted);
+
     worker.abort();
 }

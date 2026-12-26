@@ -21,6 +21,7 @@ mod tests;
 mod transport;
 mod types;
 
+pub use ctx::{oasp_anchor_drop_http, oasp_anchor_prefetch_http, oasp_anchors_http};
 pub use dispatch::handle_oasp_frame;
 #[allow(unused_imports)]
 pub use oasp_sdk::{

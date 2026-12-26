@@ -63,6 +63,8 @@ pub struct OaspRuntime {
     pub replay_ttl_ms: u64,
     pub idempotency_ttl_ms: u64,
     pub contexts: RwLock<HashMap<String, ContextRecord>>,
+    /// Generic semantic `boundary_id` -> owning `ctx_id` index (allows fork/prefetch/submit by boundary name).
+    pub anchor_index: RwLock<HashMap<String, String>>,
     pub tasks: RwLock<HashMap<String, TaskRecord>>,
     pub groups: RwLock<HashMap<String, GroupRecord>>,
     /// `(principal_id, kind, idempotency_key) -> (cached_result_json, expires_at_ms)`
@@ -83,9 +85,39 @@ impl OaspRuntime {
             replay_ttl_ms: DEFAULT_REPLAY_TTL_MS,
             idempotency_ttl_ms: DEFAULT_IDEMPOTENCY_TTL_MS,
             contexts: RwLock::new(HashMap::new()),
+            anchor_index: RwLock::new(HashMap::new()),
             tasks: RwLock::new(HashMap::new()),
             groups: RwLock::new(HashMap::new()),
             idempotency: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Resolve either a direct `ctx_id` or a registered semantic `boundary_id` to its `ctx_id`.
+    pub async fn resolve_ctx_id(&self, id_or_boundary: &str) -> String {
+        if self.contexts.read().await.contains_key(id_or_boundary) {
+            return id_or_boundary.to_string();
+        }
+        if let Some(cid) = self.anchor_index.read().await.get(id_or_boundary) {
+            return cid.clone();
+        }
+        id_or_boundary.to_string()
+    }
+
+    /// Index semantic anchors returned by any backend under `ctx_id`.
+    pub async fn register_anchors(&self, ctx_id: &str, anchors: &[Value]) {
+        if anchors.is_empty() {
+            return;
+        }
+        let mut idx = self.anchor_index.write().await;
+        for a in anchors {
+            if let Some(bid) = a
+                .get("boundary_id")
+                .or_else(|| a.get("anchor_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                idx.insert(bid.to_string(), ctx_id.to_string());
+            }
         }
     }
 

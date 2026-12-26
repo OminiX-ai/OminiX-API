@@ -19,9 +19,8 @@ use super::exec::{
     run_upstream_oasp_task,
 };
 use super::types::{
-    class_default_preemptible, class_default_priority, classify_upstream_error, next_id,
-    parse_acl_share_with, rpc_err, rpc_ok, validate_output_constraint, PrincipalContext,
-    TaskRecord, TaskSubscriber,
+    class_default_priority, classify_upstream_error, next_id, parse_acl_share_with, rpc_err,
+    rpc_ok, validate_output_constraint, PrincipalContext, TaskRecord, TaskSubscriber,
 };
 
 pub(super) async fn handle_task_reprioritize(
@@ -421,6 +420,11 @@ pub(super) async fn handle_task_submit(
         .map(str::to_string)
         .or(group_ctx);
 
+    let ctx_id = match ctx_id {
+        Some(raw) => Some(state.oasp_runtime.resolve_ctx_id(&raw).await),
+        None => None,
+    };
+
     let ctx_rec = if let Some(ref cid) = ctx_id {
         let found = state.oasp_runtime.contexts.read().await.get(cid).cloned();
         match found {
@@ -532,6 +536,9 @@ pub(super) async fn handle_task_submit(
     }
     if let Some(bounds) = params.pointer("/cache/semantic_boundaries") {
         body["x_ominix_cache"]["semantic_boundaries"] = bounds.clone();
+    }
+    if let Some(auto) = params.pointer("/cache/semantic_auto") {
+        body["x_ominix_cache"]["semantic_auto"] = auto.clone();
     }
     if let Some(ttl) = params.pointer("/cache/pin_ttl_ms").and_then(Value::as_u64) {
         body["x_ominix_cache"]["pin_ttl_ms"] = json!(ttl);
