@@ -848,6 +848,35 @@ pub(super) async fn handle_ctx_anchors(
             }
         }
     }
+    // Also federate live anchors from MLX / KDN cluster backends (e.g. dsv41-serve pairA/pairB, glm54-serve, glm53-serve).
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(1500))
+        .build()
+    {
+        let backends = state.kdn_router.healthy_backends().await;
+        for b in backends {
+            let Some(base) = b.base_url() else { continue };
+            let url = match filter_ctx {
+                Some(fc) => format!("{}/v1/oasp/anchors?ctx_id={}", base.trim_end_matches('/'), fc),
+                None => format!("{}/v1/oasp/anchors", base.trim_end_matches('/')),
+            };
+            if let Ok(resp) = client.get(&url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        if let Some(arr) = val.get("anchors").and_then(Value::as_array) {
+                            for a in arr {
+                                if let Some(bid) = a.get("boundary_id").and_then(Value::as_str) {
+                                    if seen.insert(bid.to_string()) {
+                                        anchors.push(a.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     let _ = out_tx.send(rpc_ok(req_id, json!({ "anchors": anchors })));
 }
 
@@ -921,6 +950,36 @@ pub(super) async fn handle_ctx_anchor_prefetch(
         }
     }
 
+    // Also try MLX / KDN cluster backends (dsv41-serve / glm54-serve / glm53-serve) when present.
+    if let Some(ref bid) = boundary_id {
+        if let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(15))
+            .build()
+        {
+            let mut body = json!({ "boundary_id": bid });
+            if let Some(ttl) = pin_ttl_ms {
+                body["pin_ttl_ms"] = json!(ttl);
+            }
+            for b in state.kdn_router.healthy_backends().await {
+                let Some(base) = b.base_url() else { continue };
+                let url = format!("{}/v1/oasp/anchor/prefetch", base.trim_end_matches('/'));
+                if let Ok(resp) = client.post(&url).json(&body).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(mut val) = resp.json::<Value>().await {
+                            if val.get("ok").and_then(Value::as_bool) == Some(true) {
+                                if let Some(ref cid) = resolved_cid {
+                                    val["ctx_id"] = json!(cid);
+                                }
+                                let _ = out_tx.send(rpc_ok(req_id, val));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let _ = out_tx.send(rpc_ok(
         req_id,
         json!({
@@ -985,6 +1044,27 @@ pub(super) async fn handle_ctx_anchor_drop(
     if let Some(ascend) = state.ascend_cluster.as_ref() {
         if ascend.drop_engine_anchor(&boundary_id, unpin).await {
             deleted = true;
+        }
+    }
+    if !boundary_id.is_empty() {
+        if let Ok(client) = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(1500))
+            .build()
+        {
+            let body = json!({ "boundary_id": boundary_id, "unpin": unpin });
+            for b in state.kdn_router.healthy_backends().await {
+                let Some(base) = b.base_url() else { continue };
+                let url = format!("{}/v1/oasp/anchor/drop", base.trim_end_matches('/'));
+                if let Ok(resp) = client.post(&url).json(&body).send().await {
+                    if resp.status().is_success() {
+                        if let Ok(val) = resp.json::<Value>().await {
+                            if val.get("deleted").and_then(Value::as_bool) == Some(true) {
+                                deleted = true;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     let _ = out_tx.send(rpc_ok(
