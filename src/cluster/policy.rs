@@ -31,6 +31,11 @@ pub const DEFAULT_SCALE_OUT_SUSTAIN_MS: u64 = 10_000;
 pub const DEFAULT_CONTENTION_DEFER_MS: u64 = 150;
 /// Default Mode A maximum total contention deferral window (bounded to prevent starvation).
 pub const DEFAULT_CONTENTION_MAX_DEFER_MS: u64 = 2_000;
+/// Default Mode A contention-aware deferral poll step for heavy 4-Mac video tasks (`magi-2`, `minimax-h3`).
+pub const DEFAULT_VIDEO_CONTENTION_DEFER_MS: u64 = 1_000;
+/// Default Mode A maximum contention deferral window for heavy 4-Mac video tasks (`600 s` = 10 min)
+/// so batch video jobs wait for active DeepSeek TP=4 turns to drain instead of launching after 2 s.
+pub const DEFAULT_VIDEO_CONTENTION_MAX_DEFER_MS: u64 = 600_000;
 
 /// Cluster operating topology mode (ADR 0005 Decision 4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -92,6 +97,10 @@ pub struct ClusterConfig {
     pub contention_defer_ms: u64,
     #[serde(default = "default_contention_max_defer_ms")]
     pub contention_max_defer_ms: u64,
+    #[serde(default = "default_video_contention_defer_ms")]
+    pub video_contention_defer_ms: u64,
+    #[serde(default = "default_video_contention_max_defer_ms")]
+    pub video_contention_max_defer_ms: u64,
     /// Optional default model ID when an incoming request omits `model`.
     #[serde(default)]
     pub default_model: Option<String>,
@@ -120,6 +129,8 @@ impl Default for ClusterConfig {
             scale_out_sustain_ms: DEFAULT_SCALE_OUT_SUSTAIN_MS,
             contention_defer_ms: DEFAULT_CONTENTION_DEFER_MS,
             contention_max_defer_ms: DEFAULT_CONTENTION_MAX_DEFER_MS,
+            video_contention_defer_ms: DEFAULT_VIDEO_CONTENTION_DEFER_MS,
+            video_contention_max_defer_ms: DEFAULT_VIDEO_CONTENTION_MAX_DEFER_MS,
             default_model: None,
             strict_models: false,
             nodes: Vec::new(),
@@ -531,6 +542,12 @@ fn default_contention_defer_ms() -> u64 {
 }
 fn default_contention_max_defer_ms() -> u64 {
     DEFAULT_CONTENTION_MAX_DEFER_MS
+}
+fn default_video_contention_defer_ms() -> u64 {
+    DEFAULT_VIDEO_CONTENTION_DEFER_MS
+}
+fn default_video_contention_max_defer_ms() -> u64 {
+    DEFAULT_VIDEO_CONTENTION_MAX_DEFER_MS
 }
 fn default_total_mem_gb() -> f64 {
     256.0

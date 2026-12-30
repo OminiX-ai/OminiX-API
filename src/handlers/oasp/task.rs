@@ -466,6 +466,8 @@ pub(super) async fn handle_task_submit(
             "cond_path",
             "reference_groups",
             "ref_groups",
+            "yield_on_llm",
+            "yield_max_s",
         ] {
             if !obj.contains_key(key) {
                 if let Some(v) = params.get(key) {

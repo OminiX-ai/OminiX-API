@@ -9,7 +9,7 @@ use salvo::http::StatusCode;
 use salvo::prelude::*;
 use serde_json::{json, Value};
 
-use crate::cluster::{AdmissionEventCallback, ClusterScheduler};
+use crate::cluster::{AdmissionEventCallback, AdmissionStatus, ClusterScheduler};
 use crate::error::render_error;
 use crate::handlers::helpers::get_state;
 use crate::handlers::oasp::types::{
@@ -256,7 +256,44 @@ fn extract_port_from_url(base_url: &str) -> u16 {
         .unwrap_or(8026)
 }
 
-async fn boot_magi2_daemon(base_url: &str, launch_script: &Path) -> Result<u64, (u16, String)> {
+fn extract_host_port_from_url(base_url: &str) -> Option<String> {
+    let trimmed = base_url
+        .trim()
+        .trim_start_matches("http://")
+        .trim_start_matches("https://");
+    let host_port = trimmed.split('/').next().unwrap_or("").trim();
+    if host_port.is_empty() {
+        None
+    } else {
+        Some(host_port.to_string())
+    }
+}
+
+async fn resolve_magi2_yield_state_addr(cluster: Option<&Arc<ClusterScheduler>>) -> Option<String> {
+    if let Ok(raw) = std::env::var("MAGI2_YIELD_STATE_ADDR") {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(c) = cluster {
+        if let Some(addr) = c.primary_llm_state_addr().await {
+            return Some(addr);
+        }
+    }
+    std::env::var("RESPONSES_UPSTREAM_URL")
+        .ok()
+        .and_then(|u| extract_host_port_from_url(&u))
+}
+
+async fn boot_magi2_daemon(
+    base_url: &str,
+    launch_script: &Path,
+    yield_state_addr: Option<&str>,
+) -> Result<u64, (u16, String)> {
     let t0 = Instant::now();
     let http_port = extract_port_from_url(base_url);
     let coord_port = 61500u16 + ((std::time::SystemTime::now()
@@ -281,15 +318,19 @@ async fn boot_magi2_daemon(base_url: &str, launch_script: &Path) -> Result<u64, 
     let transport_flag = if transport == "jaccl" { "--jaccl" } else { "--tcp" };
 
     tracing::info!(
-        "Booting on-demand 4-Mac magi2-daemon on :{} (transport={}, coord={}, dense_bits={}, cache_gb={})",
+        "Booting on-demand 4-Mac magi2-daemon on :{} (transport={}, coord={}, dense_bits={}, cache_gb={}, yield_addr={:?})",
         http_port,
         transport,
         coord_port,
         dense_bits,
-        cache_gb
+        cache_gb,
+        yield_state_addr
     );
 
     let mut cmd = tokio::process::Command::new("/bin/bash");
+    if let Some(addr) = yield_state_addr {
+        cmd.env("MAGI2_YIELD_STATE_ADDR", addr);
+    }
     cmd.arg(launch_script)
         .arg(transport_flag)
         .arg("--http-port")
@@ -498,7 +539,7 @@ pub async fn call_h3_generate_scheduled(
 
     // 2. Yield to higher-priority active primary LLM (dsv41-serve) when batch/background/low-priority
     let contention_deferred_ms = if let Some(c) = cluster {
-        c.maybe_defer_for_contention(
+        c.maybe_defer_video_for_contention(
             &requested_model,
             "ms001",
             &sched.class,
@@ -509,6 +550,15 @@ pub async fn call_h3_generate_scheduled(
     } else {
         0
     };
+    if let Some(cb) = on_contention {
+        cb(AdmissionStatus::ReplicaSelected {
+            model_id: requested_model.clone(),
+            replica_id: "h3-daemon".to_string(),
+            node_id: "ms001".to_string(),
+            base_url: base_url.clone(),
+            prefix_affinity_hit: false,
+        });
+    }
 
     let out_root = h3_output_root();
     let has_out_dir = obj
@@ -673,13 +723,20 @@ pub async fn call_magi2_generate_scheduled(
             obj.insert("seconds".to_string(), dur);
         }
     }
-    // Apply fast high-quality defaults if caller omitted them.
+    // Apply jitter-free high-quality defaults if caller omitted them:
+    // native 25.0 fps + interp_fps=1 (no VTFrameProcessor 12.5Hz optical-flow jitter),
+    // accelerated by Sol-Sage2 + TeaCache + Dual-ANE SPAN-2x (0% GPU, ~2s).
     obj.entry("resolution".to_string()).or_insert_with(|| json!("540p"));
-    obj.entry("fps".to_string()).or_insert_with(|| json!(12.5));
+    obj.entry("fps".to_string()).or_insert_with(|| json!(25.0));
     obj.entry("teacache".to_string()).or_insert_with(|| json!(0.15));
     obj.entry("sol_keep".to_string()).or_insert_with(|| json!("auto"));
     obj.entry("upscale_ane".to_string()).or_insert_with(|| json!(true));
-    obj.entry("interp_fps".to_string()).or_insert_with(|| json!(2));
+    obj.entry("interp_fps".to_string()).or_insert_with(|| json!(1));
+    // Default batch/background video jobs cooperatively yield between DiT steps when primary LLM is busy;
+    // explicit interactive/agent priority callers bypass step-level yield unless they opt in.
+    let default_yield_on_llm = sched.preemptible || sched.priority < 110;
+    obj.entry("yield_on_llm".to_string())
+        .or_insert_with(|| json!(default_yield_on_llm));
 
     // 1. Acquire shared single-GPU video slot in strict OASP priority order
     let (_permit, queue_wait_ms) = h3_priority_gate().acquire(sched.priority).await;
@@ -687,7 +744,7 @@ pub async fn call_magi2_generate_scheduled(
 
     // 2. Yield to active primary LLM (dsv41-serve) for batch/background/low-priority requests
     let contention_deferred_ms = if let Some(c) = cluster {
-        c.maybe_defer_for_contention(
+        c.maybe_defer_video_for_contention(
             &requested_model,
             "ms001",
             &sched.class,
@@ -698,6 +755,15 @@ pub async fn call_magi2_generate_scheduled(
     } else {
         0
     };
+    if let Some(cb) = on_contention {
+        cb(AdmissionStatus::ReplicaSelected {
+            model_id: requested_model.clone(),
+            replica_id: "magi2-daemon".to_string(),
+            node_id: "ms001".to_string(),
+            base_url: base_url.clone(),
+            prefix_affinity_hit: false,
+        });
+    }
 
     // 3. Phase 1: Zero-overlap Qwen3.5-27B-8bit prompt encoding BEFORE DiT loads.
     // Arm cancellation-safe RAII guard immediately so client disconnects NEVER leak an 85 GB/Mac daemon.
@@ -729,9 +795,10 @@ pub async fn call_magi2_generate_scheduled(
     }
 
     // 4. Phase 2: Boot on-demand 4-Mac magi2-daemon if not already healthy
+    let yield_state_addr = resolve_magi2_yield_state_addr(cluster).await;
     let boot_ms = if !probe_magi2_health(&base_url).await {
         guard.armed = true;
-        match boot_magi2_daemon(&base_url, &launch_script).await {
+        match boot_magi2_daemon(&base_url, &launch_script, yield_state_addr.as_deref()).await {
             Ok(ms) => ms,
             Err(e) => {
                 let _ = shutdown_magi2_and_wait(&base_url).await;
@@ -977,5 +1044,9 @@ mod tests {
         assert!(!is_magi2_model("h3"));
         assert_eq!(extract_port_from_url("http://127.0.0.1:8026"), 8026);
         assert_eq!(extract_port_from_url("http://127.0.0.1:9001/"), 9001);
+        assert_eq!(
+            extract_host_port_from_url("http://127.0.0.1:8013/v1"),
+            Some("127.0.0.1:8013".to_string())
+        );
     }
 }
