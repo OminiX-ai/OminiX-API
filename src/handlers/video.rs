@@ -122,7 +122,7 @@ fn magi2_cache_gb() -> String {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "8".to_string())
+        .unwrap_or_else(|| "6".to_string())
 }
 
 /// Transport for 4-Mac `magi2-daemon` (`"tcp"` default to avoid macOS TB5 RDMA QP exhaustion when
@@ -174,16 +174,67 @@ pub async fn probe_magi2_health(base_url: &str) -> bool {
         && val.get("ready").and_then(Value::as_bool).unwrap_or(true)
 }
 
+/// Force-kill any orphaned `launch4_magi2_daemon.sh` / `magi2-daemon` across all 4 Macs.
+/// Guarantees two ~85 GB/Mac instances can NEVER overlap even after an HTTP disconnect or OOM kill.
+async fn force_reap_magi2_cluster() {
+    let script = r#"
+pkill -9 -f "[l]aunch4_magi2_daemon.sh" 2>/dev/null || true
+pkill -9 -x magi2-daemon 2>/dev/null || true
+for h in ms002 ms003 ms004; do
+  ssh -o BatchMode=yes -o ConnectTimeout=4 "$h" "pkill -9 -x magi2-daemon 2>/dev/null || true" >/dev/null 2>&1 &
+done
+wait 2>/dev/null || true
+"#;
+    let _ = tokio::process::Command::new("/bin/bash")
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
 async fn shutdown_magi2_and_wait(base_url: &str) -> bool {
     let url = format!("{base_url}/shutdown");
     let _ = h3_health_client().post(&url).send().await;
-    for _ in 0..30 {
+    for _ in 0..24 {
         tokio::time::sleep(Duration::from_millis(250)).await;
         if !probe_magi2_health(base_url).await {
+            // Confirm no orphaned remote/local magi2-daemon remains before returning.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            force_reap_magi2_cluster().await;
             return true;
         }
     }
-    false
+    tracing::warn!("MAGI-2 graceful /shutdown timed out -> force-reaping across ms001..ms004");
+    force_reap_magi2_cluster().await;
+    !probe_magi2_health(base_url).await
+}
+
+/// Cancellation-safe RAII guard for an active on-demand MAGI-2 request.
+/// If the HTTP client disconnects or times out mid-generation (causing Tokio to cancel & drop
+/// the handler future before Phase 4 runs), `Drop` removes the temp condition file and spawns
+/// a detached background reap so an 85 GB/Mac `magi2-daemon` can NEVER leak into the next request.
+struct Magi2LifecycleGuard {
+    base_url: String,
+    temp_cond: Option<PathBuf>,
+    armed: bool,
+}
+
+impl Drop for Magi2LifecycleGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.temp_cond.take() {
+            let _ = std::fs::remove_file(p);
+        }
+        if self.armed {
+            let base = self.base_url.clone();
+            tracing::warn!("MAGI-2 request dropped/cancelled mid-flight -> spawning detached 4-Mac reap");
+            tokio::spawn(async move {
+                let _ = shutdown_magi2_and_wait(&base).await;
+            });
+        }
+    }
 }
 
 fn extract_port_from_url(base_url: &str) -> u16 {
@@ -639,13 +690,21 @@ pub async fn call_magi2_generate_scheduled(
         0
     };
 
-    // 3. Phase 1: Zero-overlap Qwen3.5-27B-8bit prompt encoding BEFORE DiT loads
-    let mut temp_cond_path: Option<PathBuf> = None;
+    // 3. Phase 1: Zero-overlap Qwen3.5-27B-8bit prompt encoding BEFORE DiT loads.
+    // Arm cancellation-safe RAII guard immediately so client disconnects NEVER leak an 85 GB/Mac daemon.
+    let mut guard = Magi2LifecycleGuard {
+        base_url: base_url.clone(),
+        temp_cond: None,
+        armed: false,
+    };
     let mut encode_ms = 0u64;
     if !has_cond {
         if probe_magi2_health(&base_url).await {
             tracing::info!("Unloading warm magi2-daemon before 27B prompt encoding to avoid ms001 RAM overlap");
             let _ = shutdown_magi2_and_wait(&base_url).await;
+        } else {
+            // Reap any orphaned zombie magi2-daemon (e.g. hung single-threaded HTTP loop) BEFORE 27B load!
+            force_reap_magi2_cluster().await;
         }
         let cond_file = PathBuf::from(format!(
             "/tmp/magi2_api_cond_{}.safetensors",
@@ -657,21 +716,22 @@ pub async fn call_magi2_generate_scheduled(
             "cond_path".to_string(),
             json!(cond_file.to_string_lossy().to_string()),
         );
-        temp_cond_path = Some(cond_file);
+        guard.temp_cond = Some(cond_file);
     }
 
     // 4. Phase 2: Boot on-demand 4-Mac magi2-daemon if not already healthy
     let boot_ms = if !probe_magi2_health(&base_url).await {
+        guard.armed = true;
         match boot_magi2_daemon(&base_url, &launch_script).await {
             Ok(ms) => ms,
             Err(e) => {
-                if let Some(p) = temp_cond_path.take() {
-                    let _ = std::fs::remove_file(p);
-                }
+                let _ = shutdown_magi2_and_wait(&base_url).await;
+                guard.armed = false;
                 return Err(e);
             }
         }
     } else {
+        guard.armed = true;
         0
     };
 
@@ -684,11 +744,9 @@ pub async fn call_magi2_generate_scheduled(
     {
         let run_dir = out_root.join(format!("magi2_{}", uuid::Uuid::new_v4().simple()));
         if let Err(e) = std::fs::create_dir_all(&run_dir) {
-            if let Some(p) = temp_cond_path.take() {
-                let _ = std::fs::remove_file(p);
-            }
             if magi2_idle_shutdown_secs() == 0 {
                 let _ = shutdown_magi2_and_wait(&base_url).await;
+                guard.armed = false;
             }
             return Err((500, format!("failed creating MAGI-2 output directory: {e}")));
         }
@@ -735,15 +793,18 @@ pub async fn call_magi2_generate_scheduled(
     }
     .await;
 
-    if let Some(p) = temp_cond_path.take() {
+    if let Some(p) = guard.temp_cond.take() {
         let _ = std::fs::remove_file(p);
     }
 
     // 6. Phase 4: Immediately release ~80 GB/Mac (or arm idle shutdown timer)
     let idle_secs = magi2_idle_shutdown_secs();
-    let unloaded = if idle_secs == 0 {
-        shutdown_magi2_and_wait(&base_url).await
+    let unloaded = if idle_secs == 0 || gen_res.is_err() {
+        let ok = shutdown_magi2_and_wait(&base_url).await;
+        guard.armed = false;
+        ok
     } else {
+        guard.armed = false;
         let base_bg = base_url.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(idle_secs)).await;
