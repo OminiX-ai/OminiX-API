@@ -16,6 +16,7 @@ use crate::state::AppState;
 
 use super::exec::{
     run_kdn_oasp_task, run_local_oasp_asr_task, run_local_oasp_task, run_local_oasp_tts_task,
+    run_oasp_agent_search_task, run_oasp_search_task, run_oasp_video_task,
     run_upstream_oasp_task,
 };
 use super::types::{
@@ -270,17 +271,41 @@ pub(super) async fn handle_task_submit(
         }
     }
 
-    let modality = params
+    let raw_modality = params
         .get("modality")
         .and_then(Value::as_str)
-        .unwrap_or("llm")
-        .to_ascii_lowercase();
-    if !matches!(modality.as_str(), "llm" | "vlm" | "asr" | "tts") {
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_else(|| {
+            let m = params
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if m == "minimax-h3" || m == "h3" || m == "pi-h3" || crate::handlers::video::is_magi2_model(&m) {
+                "video".to_string()
+            } else if m == "searxng" {
+                "search".to_string()
+            } else if m == "agent-reach" || m == "agent-search" {
+                "agent_search".to_string()
+            } else {
+                "llm".to_string()
+            }
+        });
+    let modality = match raw_modality.as_str() {
+        "realtime_h3" | "h3" | "minimax-h3" | "magi-2" | "magi2" | "video_gen" => "video".to_string(),
+        "searxng" | "web_search" => "search".to_string(),
+        "agent_reach" | "agent-reach" | "agent-search" | "web_read" => "agent_search".to_string(),
+        other => other.to_string(),
+    };
+    if !matches!(
+        modality.as_str(),
+        "llm" | "vlm" | "asr" | "tts" | "video" | "search" | "agent_search"
+    ) {
         let _ = out_tx.send(rpc_err(
             req_id,
             OaspErrorCode::UnsupportedModality,
             format!(
-                "modality '{modality}' is not supported on this OASP worker (supported: 'llm', 'vlm', 'asr', 'tts')"
+                "modality '{modality}' is not supported on this OASP worker (supported: 'llm', 'vlm', 'asr', 'tts', 'video', 'search', 'agent_search')"
             ),
             None,
         ));
@@ -354,6 +379,193 @@ pub(super) async fn handle_task_submit(
                 return;
             }
         }
+    } else {
+        None
+    };
+
+    let video_payload = if modality == "video" {
+        let src = params
+            .get("input")
+            .filter(|v| v.is_object())
+            .unwrap_or(&params);
+        let mut obj = src.as_object().cloned().unwrap_or_default();
+        if let Some(m) = params.get("model").and_then(Value::as_str) {
+            obj.entry("model".to_string()).or_insert_with(|| json!(m));
+        }
+        if !obj.contains_key("prompt") {
+            if let Some(p) = params
+                .get("prompt")
+                .or_else(|| params.get("input").filter(|v| v.is_string()))
+                .or_else(|| params.get("delta").filter(|v| v.is_string()))
+            {
+                obj.insert("prompt".to_string(), p.clone());
+            }
+        }
+        for key in [
+            "width",
+            "height",
+            "frames",
+            "steps",
+            "seed",
+            "out_dir",
+            "sr",
+            "image",
+            "image_b64",
+            "response_format",
+        ] {
+            if !obj.contains_key(key) {
+                if let Some(v) = params.get(key) {
+                    obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+        let has_prompt = obj
+            .get("prompt")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_prompt {
+            let _ = out_tx.send(rpc_err(
+                req_id,
+                OaspErrorCode::InvalidParams,
+                "modality 'video' requires non-empty 'prompt' string",
+                None,
+            ));
+            return;
+        }
+        Some(Value::Object(obj))
+    } else {
+        None
+    };
+
+    let search_payload = if modality == "search" {
+        let src = params
+            .get("input")
+            .filter(|v| v.is_object())
+            .unwrap_or(&params);
+        let mut obj = src.as_object().cloned().unwrap_or_default();
+        if !obj.contains_key("q") && !obj.contains_key("query") {
+            if let Some(q) = params
+                .get("q")
+                .or_else(|| params.get("query"))
+                .or_else(|| params.get("input").filter(|v| v.is_string()))
+                .or_else(|| params.get("delta").filter(|v| v.is_string()))
+            {
+                obj.insert("q".to_string(), q.clone());
+            }
+        }
+        for key in [
+            "categories",
+            "language",
+            "pageno",
+            "time_range",
+            "safesearch",
+            "engines",
+            "limit",
+        ] {
+            if !obj.contains_key(key) {
+                if let Some(v) = params.get(key) {
+                    obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+        let has_q = obj
+            .get("q")
+            .or_else(|| obj.get("query"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_q {
+            let _ = out_tx.send(rpc_err(
+                req_id,
+                OaspErrorCode::InvalidParams,
+                "modality 'search' requires non-empty 'q' or 'query' string",
+                None,
+            ));
+            return;
+        }
+        Some(Value::Object(obj))
+    } else {
+        None
+    };
+
+    let agent_search_req = if modality == "agent_search" {
+        let src = params
+            .get("input")
+            .filter(|v| v.is_object())
+            .unwrap_or(&params);
+        let mut obj = src.as_object().cloned().unwrap_or_default();
+        for key in ["op", "query", "url", "channel", "action", "params", "limit", "backend", "timeout"] {
+            if !obj.contains_key(key) {
+                if let Some(v) = params.get(key) {
+                    obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+        if !obj.contains_key("query") && !obj.contains_key("url") {
+            if let Some(s) = params
+                .get("input")
+                .or_else(|| params.get("delta"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if s.starts_with("http://") || s.starts_with("https://") {
+                    obj.insert("url".to_string(), json!(s));
+                } else {
+                    obj.insert("query".to_string(), json!(s));
+                }
+            }
+        }
+        let op = obj
+            .remove("op")
+            .and_then(|v| v.as_str().map(|s| s.trim().to_ascii_lowercase()))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                if obj.contains_key("action") {
+                    "action".to_string()
+                } else if obj.contains_key("url") {
+                    "read".to_string()
+                } else {
+                    "search".to_string()
+                }
+            });
+        if !matches!(op.as_str(), "search" | "read" | "action" | "channels" | "doctor") {
+            let _ = out_tx.send(rpc_err(
+                req_id,
+                OaspErrorCode::InvalidParams,
+                format!("unsupported agent_search op '{op}' (expected: search, read, action, channels, doctor)"),
+                None,
+            ));
+            return;
+        }
+        if op == "search"
+            && !obj
+                .get("query")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            let _ = out_tx.send(rpc_err(
+                req_id,
+                OaspErrorCode::InvalidParams,
+                "modality 'agent_search' op 'search' requires non-empty 'query'",
+                None,
+            ));
+            return;
+        }
+        if op == "read"
+            && !obj
+                .get("url")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            let _ = out_tx.send(rpc_err(
+                req_id,
+                OaspErrorCode::InvalidParams,
+                "modality 'agent_search' op 'read' requires non-empty 'url'",
+                None,
+            ));
+            return;
+        }
+        Some((op, Value::Object(obj)))
     } else {
         None
     };
@@ -482,13 +694,24 @@ pub(super) async fn handle_task_submit(
         .cloned()
         .or(group_default_sched)
         .unwrap_or_else(|| json!({}));
+    let sched_exec = resolved_sched.clone();
     let class = resolved_sched.class;
     let priority = resolved_sched.priority;
     let clamped = resolved_sched.clamped;
     let preemptible = resolved_sched.preemptible;
     let sched_source = resolved_sched.source;
 
-    let replica_id = if modality == "asr" || modality == "tts" {
+    let replica_id = if modality == "video" {
+        if crate::handlers::video::is_magi2_model(&model) {
+            "magi2-nvfp4-ep4".to_string()
+        } else {
+            "minimax-h3-tp4".to_string()
+        }
+    } else if modality == "search" {
+        "searxng-local".to_string()
+    } else if modality == "agent_search" {
+        "agent-reach-local".to_string()
+    } else if modality == "asr" || modality == "tts" {
         "mlx-local-0".to_string()
     } else if let Some(cluster) = state
         .ascend_cluster
@@ -685,6 +908,27 @@ pub(super) async fn handle_task_submit(
                 t_submit,
             )
             .await;
+            return;
+        }
+
+        if modality_exec == "video" {
+            let mut payload = video_payload.unwrap_or_else(|| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.entry("model".to_string()).or_insert_with(|| json!(model_exec));
+            }
+            run_oasp_video_task(&st_exec, &tid_exec, model_exec, payload, sched_exec, t_submit).await;
+            return;
+        }
+
+        if modality_exec == "search" {
+            let payload = search_payload.unwrap_or_else(|| json!({}));
+            run_oasp_search_task(&st_exec, &tid_exec, model_exec, payload, sched_exec, t_submit).await;
+            return;
+        }
+
+        if modality_exec == "agent_search" {
+            let (op, payload) = agent_search_req.unwrap_or_else(|| ("search".to_string(), json!({})));
+            run_oasp_agent_search_task(&st_exec, &tid_exec, model_exec, op, payload, sched_exec, t_submit).await;
             return;
         }
 

@@ -946,3 +946,255 @@ pub(super) async fn run_local_oasp_tts_task(
         }
     }
 }
+
+/// Execute an OASP `modality: "video"` (MiniMax-H3 / MAGI-2) task
+/// with strict OASP priority queueing and GPU contention deferral behind active `dsv41-serve` slots.
+pub(super) async fn run_oasp_video_task(
+    state: &AppState,
+    task_id: &str,
+    model: String,
+    payload: Value,
+    sched: super::types::ResolvedSchedule,
+    t_submit: Instant,
+) {
+    let st_cb = state.clone();
+    let tid_cb = task_id.to_string();
+    let on_contention: crate::cluster::AdmissionEventCallback =
+        std::sync::Arc::new(move |ev: crate::cluster::AdmissionStatus| {
+            let st = st_cb.clone();
+            let tid = tid_cb.clone();
+            tokio::spawn(async move {
+                if let crate::cluster::AdmissionStatus::ContentionDeferred {
+                    model_id,
+                    node_id,
+                    primary_active_slots,
+                    defer_ms,
+                } = ev
+                {
+                    st.oasp_runtime
+                        .emit_task_event(
+                            &tid,
+                            json!({
+                                "type": "task.admission",
+                                "state": "contention_deferred",
+                                "model": model_id,
+                                "node_id": node_id,
+                                "primary_active_slots": primary_active_slots,
+                                "defer_ms": defer_ms,
+                            }),
+                        )
+                        .await;
+                }
+            });
+        });
+
+    match crate::handlers::video::call_video_generate_scheduled(
+        state.cluster.as_ref(),
+        &payload,
+        &sched,
+        Some(&on_contention),
+    )
+    .await
+    {
+        Ok((res, queue_wait_ms, contention_deferred_ms)) => {
+            let total_ms = t_submit.elapsed().as_millis() as u64;
+            let resolved_model = res
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(&model)
+                .to_string();
+            let mp4_path = res.get("mp4_path").cloned().unwrap_or(Value::Null);
+            let download_url = res.get("download_url").cloned().unwrap_or(Value::Null);
+            let frames = res.get("frames").and_then(Value::as_u64).unwrap_or(0);
+            let clip_s = res.get("clip_s").and_then(Value::as_f64).unwrap_or(0.0);
+
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({
+                        "type": "task.delta",
+                        "kind": "video",
+                        "mp4_path": mp4_path,
+                        "download_url": download_url,
+                        "frames": frames,
+                        "clip_s": clip_s,
+                    }),
+                )
+                .await;
+
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({
+                        "type": "task.completed",
+                        "status": "completed",
+                        "modality": "video",
+                        "model": resolved_model,
+                        "result": res,
+                        "mp4_path": mp4_path,
+                        "download_url": download_url,
+                        "frames": frames,
+                        "clip_s": clip_s,
+                        "output": [{
+                            "type": "video",
+                            "mp4_path": mp4_path,
+                            "download_url": download_url,
+                            "frames": frames,
+                            "clip_s": clip_s,
+                        }],
+                        "timing": {
+                            "ttft_ms": total_ms,
+                            "total_ms": total_ms,
+                            "queue_wait_ms": queue_wait_ms,
+                            "contention_deferred_ms": contention_deferred_ms,
+                        },
+                    }),
+                )
+                .await;
+            state
+                .oasp_runtime
+                .on_task_terminal(state, task_id, "completed")
+                .await;
+        }
+        Err((code, msg)) => {
+            emit_classified_failure(state, task_id, code, "", &format!("H3 video failed: {msg}")).await;
+        }
+    }
+}
+
+/// Execute an OASP `modality: "search"` (SearXNG) task via `SEARXNG_UPSTREAM_URL`
+/// with OASP priority queueing.
+pub(super) async fn run_oasp_search_task(
+    state: &AppState,
+    task_id: &str,
+    model: String,
+    payload: Value,
+    sched: super::types::ResolvedSchedule,
+    t_submit: Instant,
+) {
+    match crate::handlers::search::call_searxng_search_scheduled(&payload, &sched).await {
+        Ok((res, queue_wait_ms)) => {
+            let total_ms = t_submit.elapsed().as_millis() as u64;
+            let results = res.get("results").cloned().unwrap_or_else(|| json!([]));
+            let count = results.as_array().map(|a| a.len()).unwrap_or(0);
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({
+                        "type": "task.delta",
+                        "kind": "search_results",
+                        "count": count,
+                        "results": results,
+                    }),
+                )
+                .await;
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({
+                        "type": "task.completed",
+                        "status": "completed",
+                        "modality": "search",
+                        "model": model,
+                        "result": res,
+                        "results": results,
+                        "output": [{
+                            "type": "search_results",
+                            "count": count,
+                            "results": results,
+                        }],
+                        "timing": {
+                            "ttft_ms": total_ms,
+                            "total_ms": total_ms,
+                            "queue_wait_ms": queue_wait_ms,
+                        },
+                    }),
+                )
+                .await;
+            state
+                .oasp_runtime
+                .on_task_terminal(state, task_id, "completed")
+                .await;
+        }
+        Err((code, msg)) => {
+            emit_classified_failure(state, task_id, code, "", &format!("SearXNG search failed: {msg}")).await;
+        }
+    }
+}
+
+/// Execute an OASP `modality: "agent_search"` (Agent-Reach) task via `AGENT_REACH_UPSTREAM_URL`
+/// with OASP priority queueing.
+pub(super) async fn run_oasp_agent_search_task(
+    state: &AppState,
+    task_id: &str,
+    model: String,
+    op: String,
+    payload: Value,
+    sched: super::types::ResolvedSchedule,
+    t_submit: Instant,
+) {
+    let body_opt = if matches!(op.as_str(), "channels" | "doctor") {
+        None
+    } else {
+        Some(&payload)
+    };
+    match crate::handlers::search::call_agent_reach_scheduled(&op, body_opt, &sched).await {
+        Ok((res, queue_wait_ms)) => {
+            let total_ms = t_submit.elapsed().as_millis() as u64;
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({
+                        "type": "task.delta",
+                        "kind": "agent_search",
+                        "op": op,
+                        "result": res,
+                    }),
+                )
+                .await;
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({
+                        "type": "task.completed",
+                        "status": "completed",
+                        "modality": "agent_search",
+                        "model": model,
+                        "op": op,
+                        "result": res,
+                        "output": [{
+                            "type": "agent_search",
+                            "op": op,
+                            "result": res,
+                        }],
+                        "timing": {
+                            "ttft_ms": total_ms,
+                            "total_ms": total_ms,
+                            "queue_wait_ms": queue_wait_ms,
+                        },
+                    }),
+                )
+                .await;
+            state
+                .oasp_runtime
+                .on_task_terminal(state, task_id, "completed")
+                .await;
+        }
+        Err((code, msg)) => {
+            emit_classified_failure(
+                state,
+                task_id,
+                code,
+                "",
+                &format!("Agent-Reach '{op}' failed: {msg}"),
+            )
+            .await;
+        }
+    }
+}

@@ -1,14 +1,15 @@
 //! OASP/1.0-draft core types, ACL principal context, and §13 error code helpers
 //! aligned 100% with [`oasp_sdk::protocol`] and [`oasp_sdk::error`].
 
-use std::collections::{HashSet, VecDeque};
+use std::cmp::{Ordering as CmpOrdering, Reverse};
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use oasp_sdk::{GroupPolicy, OaspErrorCode, WorkloadClass};
 use serde_json::{json, Value};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::AbortHandle;
 
 pub const DEFAULT_ENGINE_STATE_INTERVAL_MS: u64 = 500;
@@ -118,8 +119,9 @@ pub fn default_class_for_modality_and_catalog(
     }
     match modality.trim().to_ascii_lowercase().as_str() {
         "asr" | "tts" | "realtime_h3" | "realtime_voice" => ("interactive", "modality_default"),
-        "ocr" => ("control", "modality_default"),
-        "image" | "image_gen" | "embed" | "embedding" => ("batch", "modality_default"),
+        "ocr" | "wam" | "robotics" | "world_action_model" => ("control", "modality_default"),
+        "image" | "image_gen" | "video" | "h3" | "embed" | "embedding" => ("batch", "modality_default"),
+        "search" | "searxng" | "agent_search" | "agent_reach" | "web_read" => ("agent", "modality_default"),
         _ => ("agent", "modality_default"),
     }
 }
@@ -478,7 +480,7 @@ mod schedule_resolution_tests {
         assert_eq!(tts.class, "interactive");
         assert_eq!(tts.priority, 220);
 
-        // 2. OCR defaults to control (190); LLM defaults to agent (140)
+        // 2. OCR defaults to control (190); LLM/search/agent_search default to agent (140); video defaults to batch (80)
         let ocr = resolve_oasp_schedule(None, None, "ocr", None, &admin);
         assert_eq!(ocr.class, "control");
         assert_eq!(ocr.priority, 190);
@@ -486,6 +488,19 @@ mod schedule_resolution_tests {
         let llm = resolve_oasp_schedule(None, None, "llm", None, &admin);
         assert_eq!(llm.class, "agent");
         assert_eq!(llm.priority, 140);
+
+        let video = resolve_oasp_schedule(None, None, "video", None, &admin);
+        assert_eq!(video.class, "batch");
+        assert_eq!(video.priority, 80);
+        assert!(video.preemptible);
+
+        let search = resolve_oasp_schedule(None, None, "search", None, &admin);
+        assert_eq!(search.class, "agent");
+        assert_eq!(search.priority, 140);
+
+        let agent_search = resolve_oasp_schedule(None, None, "agent_search", None, &admin);
+        assert_eq!(agent_search.class, "agent");
+        assert_eq!(agent_search.priority, 140);
 
         // 3. Offline ASR client can explicitly downgrade itself to batch (80, preemptible)
         let offline_asr = resolve_oasp_schedule(Some(&json!({"class": "batch"})), None, "asr", None, &admin);
@@ -500,5 +515,254 @@ mod schedule_resolution_tests {
         assert_eq!(clamped.priority, 140);
         assert!(clamped.clamped);
         assert_eq!(clamped.source, "client");
+    }
+
+    #[tokio::test]
+    async fn priority_gate_wakes_highest_priority_first_and_is_cancel_safe() {
+        let gate = PriorityGate::new(1);
+        let (first_permit, wait0) = gate.acquire(100).await;
+        assert_eq!(wait0, 0);
+
+        let order = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let mut handles = Vec::new();
+        for prio in [20u8, 140, 220, 80] {
+            let g = gate.clone();
+            let ord = order.clone();
+            handles.push(tokio::spawn(async move {
+                let (_p, _) = g.acquire(prio).await;
+                ord.lock().unwrap().push(prio);
+            }));
+            tokio::task::yield_now().await;
+        }
+        // Also queue a cancelled high-priority waiter to verify zero permit leak
+        let cancelled = {
+            let g = gate.clone();
+            tokio::spawn(async move {
+                let _ = g.acquire(250).await;
+            })
+        };
+        tokio::task::yield_now().await;
+        cancelled.abort();
+        let _ = cancelled.await;
+
+        drop(first_permit);
+        for h in handles {
+            h.await.unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), vec![220, 140, 80, 20]);
+
+        // Gate must have full capacity restored after all permits drop
+        let (_final_p, _) = gate.acquire(10).await;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Cancellation-safe OASP Priority Queue Semaphore & HTTP Schedule Resolution
+// -----------------------------------------------------------------------------
+
+struct PriorityWaiter {
+    priority: u8,
+    seq: u64,
+    tx: oneshot::Sender<PriorityPermit>,
+}
+
+impl PartialEq for PriorityWaiter {
+    fn eq(&self, other: &Self) -> bool {
+        self.priority == other.priority && self.seq == other.seq
+    }
+}
+impl Eq for PriorityWaiter {}
+
+impl PartialOrd for PriorityWaiter {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for PriorityWaiter {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.priority
+            .cmp(&other.priority)
+            .then_with(|| Reverse(self.seq).cmp(&Reverse(other.seq)))
+    }
+}
+
+struct PriorityGateState {
+    available: usize,
+    next_seq: u64,
+    waiters: BinaryHeap<PriorityWaiter>,
+}
+
+/// Async concurrency limiter that wakes queued requests strictly by OASP `priority`
+/// (highest `u8` first, FIFO within the same priority) with leak-proof RAII permits.
+pub struct PriorityGate {
+    state: Mutex<PriorityGateState>,
+}
+
+pub struct PriorityPermit {
+    gate: Arc<PriorityGate>,
+}
+
+impl Drop for PriorityPermit {
+    fn drop(&mut self) {
+        self.gate.release();
+    }
+}
+
+impl PriorityGate {
+    pub fn new(max_permits: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(PriorityGateState {
+                available: max_permits.max(1),
+                next_seq: 0,
+                waiters: BinaryHeap::new(),
+            }),
+        })
+    }
+
+    /// Acquire a permit in strict OASP priority order. Returns `(permit, queue_wait_ms)`.
+    pub async fn acquire(self: &Arc<Self>, priority: u8) -> (PriorityPermit, u64) {
+        let t0 = Instant::now();
+        let rx_opt = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.available > 0 && st.waiters.is_empty() {
+                st.available -= 1;
+                None
+            } else {
+                let seq = st.next_seq;
+                st.next_seq = st.next_seq.wrapping_add(1);
+                let (tx, rx) = oneshot::channel();
+                st.waiters.push(PriorityWaiter { priority, seq, tx });
+                Some(rx)
+            }
+        };
+        match rx_opt {
+            None => (PriorityPermit { gate: self.clone() }, 0),
+            Some(rx) => match rx.await {
+                Ok(permit) => (permit, t0.elapsed().as_millis() as u64),
+                Err(_) => (PriorityPermit { gate: self.clone() }, t0.elapsed().as_millis() as u64),
+            },
+        }
+    }
+
+    fn release(self: &Arc<Self>) {
+        loop {
+            let next = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(waiter) = st.waiters.pop() {
+                    Some(waiter)
+                } else {
+                    st.available += 1;
+                    None
+                }
+            };
+            let Some(waiter) = next else {
+                return;
+            };
+            let permit = PriorityPermit { gate: self.clone() };
+            match waiter.tx.send(permit) {
+                Ok(()) => return,
+                Err(returned_permit) => {
+                    // Waiter was cancelled before receiving; avoid recursive Drop by forgetting
+                    // and looping to hand the slot to the next live waiter.
+                    std::mem::forget(returned_permit);
+                }
+            }
+        }
+    }
+}
+
+/// Resolve OASP 3-layer service priority for an HTTP request using headers
+/// (`X-OminiX-Class`/`X-OASP-Class`, `X-OminiX-Priority`/`X-OASP-Priority`, `X-OminiX-Preemptible`)
+/// and/or JSON body (`schedule` / `x_ominix_schedule`), clamped by the request's Principal authority.
+pub fn resolve_http_schedule(
+    req: &salvo::Request,
+    body: Option<&Value>,
+    modality: &str,
+) -> ResolvedSchedule {
+    let principal = super::transport::principal_from_request(req);
+    let mut merged = serde_json::Map::new();
+
+    if let Some(sched) = body
+        .and_then(|b| b.get("x_ominix_schedule").or_else(|| b.get("schedule")))
+        .and_then(Value::as_object)
+    {
+        for (k, v) in sched {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+
+    let hdr_str = |names: &[&str]| -> Option<String> {
+        for name in names {
+            if let Some(v) = req
+                .headers()
+                .get(*name)
+                .and_then(|h| h.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(v.to_string());
+            }
+        }
+        None
+    };
+
+    if !merged.contains_key("class") {
+        if let Some(c) = hdr_str(&["x-ominix-class", "x-oasp-class"]) {
+            merged.insert("class".to_string(), json!(c));
+        }
+    }
+    if !merged.contains_key("priority") {
+        if let Some(p) = hdr_str(&["x-ominix-priority", "x-oasp-priority"])
+            .and_then(|s| s.parse::<u8>().ok())
+        {
+            merged.insert("priority".to_string(), json!(p));
+        }
+    }
+    if !merged.contains_key("preemptible") {
+        if let Some(p) = hdr_str(&["x-ominix-preemptible", "x-oasp-preemptible"]) {
+            let b = matches!(p.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+            merged.insert("preemptible".to_string(), json!(b));
+        }
+    }
+
+    let client_sched = if merged.is_empty() {
+        None
+    } else {
+        Some(Value::Object(merged))
+    };
+    resolve_oasp_schedule(client_sched.as_ref(), None, modality, None, &principal)
+}
+
+/// Attach standard OASP effective-schedule telemetry headers to an HTTP response.
+pub fn apply_schedule_headers(
+    res: &mut salvo::Response,
+    sched: &ResolvedSchedule,
+    queue_wait_ms: u64,
+    contention_deferred_ms: Option<u64>,
+) {
+    let headers = res.headers_mut();
+    let pairs: [(&str, String); 5] = [
+        ("x-ominix-schedule-class", sched.class.clone()),
+        ("x-ominix-schedule-priority", sched.priority.to_string()),
+        ("x-ominix-schedule-source", sched.source.to_string()),
+        ("x-ominix-schedule-clamped", sched.clamped.to_string()),
+        ("x-ominix-queue-wait-ms", queue_wait_ms.to_string()),
+    ];
+    for (k, v) in pairs {
+        if let (Ok(hk), Ok(hv)) = (
+            salvo::http::header::HeaderName::from_bytes(k.as_bytes()),
+            v.parse(),
+        ) {
+            headers.insert(hk, hv);
+        }
+    }
+    if let Some(ms) = contention_deferred_ms {
+        if let (Ok(hk), Ok(hv)) = (
+            salvo::http::header::HeaderName::from_bytes(b"x-ominix-contention-deferred-ms"),
+            ms.to_string().parse(),
+        ) {
+            headers.insert(hk, hv);
+        }
     }
 }
