@@ -69,6 +69,9 @@ pub async fn chat_completions(
             StatusError::bad_request()
         })?;
     let raw_bytes = raw_payload.to_vec();
+    let parsed_top = serde_json::from_slice::<serde_json::Value>(&raw_bytes).ok();
+    let http_sched =
+        crate::handlers::oasp::types::resolve_http_schedule(req, parsed_top.as_ref(), "llm");
 
     // If a Huawei Ascend 8x910B / 2x8x910B cluster (OminiX-ds4f-ascend or vLLM-Ascend) is configured
     // and no explicit SGLang route claims this model, sticky-route and proxy raw JSON + SSE losslessly
@@ -103,14 +106,17 @@ pub async fn chat_completions(
                     })
                 });
             let active_mode = cluster.active_mode().await;
+            let sched_bytes =
+                crate::handlers::oasp::types::inject_resolved_schedule_bytes(raw_bytes, &http_sched);
             match cluster
-                .post_chat_completions(raw_bytes, accept_hdr.as_deref(), affinity_key.as_deref())
+                .post_chat_completions(sched_bytes, accept_hdr.as_deref(), affinity_key.as_deref())
                 .await
             {
                 Ok((replica_id, upstream_resp)) => {
                     let status = salvo::http::StatusCode::from_u16(upstream_resp.status().as_u16())
                         .unwrap_or(salvo::http::StatusCode::OK);
                     res.status_code(status);
+                    crate::handlers::oasp::types::apply_schedule_headers(res, &http_sched, 0, None);
                     if let Ok(hv) = replica_id.parse() {
                         res.headers_mut().insert("x-ominix-replica", hv);
                     }
@@ -184,8 +190,8 @@ pub async fn chat_completions(
                 prefix_key,
                 preferred_replica_id: None,
                 strict_replica_pin: false,
-                schedule_class: "interactive".to_string(),
-                priority: 220,
+                schedule_class: http_sched.class.clone(),
+                priority: http_sched.priority,
             };
             let lease = match cluster.acquire_replica(&model_name, opts, None).await {
                 Ok(l) => l,
@@ -199,7 +205,10 @@ pub async fn chat_completions(
 
             let prepared_bytes =
                 match crate::handlers::files::prepare_deepseek_chat_bytes(raw_bytes).await {
-                    Ok(b) => b,
+                    Ok(b) => crate::handlers::oasp::types::inject_resolved_schedule_bytes(
+                        b,
+                        &http_sched,
+                    ),
                     Err((code, msg)) => {
                         let sc = salvo::http::StatusCode::from_u16(code)
                             .unwrap_or(salvo::http::StatusCode::BAD_REQUEST);
@@ -220,6 +229,7 @@ pub async fn chat_completions(
                     let status = salvo::http::StatusCode::from_u16(upstream_resp.status().as_u16())
                         .unwrap_or(salvo::http::StatusCode::OK);
                     res.status_code(status);
+                    crate::handlers::oasp::types::apply_schedule_headers(res, &http_sched, 0, None);
                     let ct_string = upstream_resp
                         .headers()
                         .get(reqwest::header::CONTENT_TYPE)
@@ -316,7 +326,10 @@ pub async fn chat_completions(
             };
             let prepared_bytes =
                 match crate::handlers::files::prepare_deepseek_chat_bytes(raw_bytes).await {
-                    Ok(b) => b,
+                    Ok(b) => crate::handlers::oasp::types::inject_resolved_schedule_bytes(
+                        b,
+                        &http_sched,
+                    ),
                     Err((code, msg)) => {
                         let sc = salvo::http::StatusCode::from_u16(code)
                             .unwrap_or(salvo::http::StatusCode::BAD_REQUEST);
@@ -381,6 +394,7 @@ pub async fn chat_completions(
                     let status = salvo::http::StatusCode::from_u16(upstream_resp.status().as_u16())
                         .unwrap_or(salvo::http::StatusCode::OK);
                     res.status_code(status);
+                    crate::handlers::oasp::types::apply_schedule_headers(res, &http_sched, 0, None);
                     let ct_string = upstream_resp
                         .headers()
                         .get(reqwest::header::CONTENT_TYPE)
@@ -434,6 +448,7 @@ pub async fn chat_completions(
                     let sc = salvo::http::StatusCode::from_u16(status)
                         .unwrap_or(salvo::http::StatusCode::OK);
                     res.status_code(sc);
+                    crate::handlers::oasp::types::apply_schedule_headers(res, &http_sched, 0, None);
                     crate::handlers::files::enrich_deepseek_usage(&mut body);
                     res.render(Json(body));
                 }
@@ -462,7 +477,7 @@ pub async fn chat_completions(
             .is_some_and(|r| r.routes_model(&model_name));
         if !claimed_by_sglang && (model_name.is_empty() || upstream.routes_model(&model_name)) {
             let prepared_bytes = match crate::handlers::files::prepare_deepseek_chat_bytes(raw_bytes).await {
-                Ok(b) => b,
+                Ok(b) => crate::handlers::oasp::types::inject_resolved_schedule_bytes(b, &http_sched),
                 Err((code, msg)) => {
                     let sc = salvo::http::StatusCode::from_u16(code)
                         .unwrap_or(salvo::http::StatusCode::BAD_REQUEST);
@@ -483,6 +498,7 @@ pub async fn chat_completions(
                     let status = salvo::http::StatusCode::from_u16(upstream_resp.status().as_u16())
                         .unwrap_or(salvo::http::StatusCode::OK);
                     res.status_code(status);
+                    crate::handlers::oasp::types::apply_schedule_headers(res, &http_sched, 0, None);
                     let ct_string = upstream_resp
                         .headers()
                         .get(reqwest::header::CONTENT_TYPE)
