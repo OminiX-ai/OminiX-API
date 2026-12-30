@@ -11,6 +11,7 @@ pub mod models;
 pub mod oasp;
 pub mod ops;
 pub mod responses;
+pub mod robotics;
 pub mod search;
 pub(crate) mod sse;
 pub mod training;

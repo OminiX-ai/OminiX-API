@@ -691,7 +691,7 @@ async fn try_acquire_cluster_for_responses(
         .sglang_router
         .as_ref()
         .is_some_and(|r| r.routes_model(model))
-        || state.kdn_router.has_kdn_prefill_pair(model).await
+        || (!cluster.is_elastic_model(model).await && state.kdn_router.has_kdn_prefill_pair(model).await)
     {
         return None;
     }

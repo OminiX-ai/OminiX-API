@@ -20,7 +20,7 @@ use crate::state::AppState;
 
 use super::exec::{
     run_kdn_oasp_task, run_local_oasp_asr_task, run_local_oasp_task, run_local_oasp_tts_task,
-    run_oasp_agent_search_task, run_oasp_search_task, run_oasp_video_task,
+    run_oasp_agent_search_task, run_oasp_search_task, run_oasp_video_task, run_oasp_wam_task,
     run_upstream_oasp_task,
 };
 use super::types::{
@@ -285,7 +285,9 @@ pub(super) async fn handle_task_submit(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if m == "minimax-h3" || m == "h3" || m == "pi-h3" || crate::handlers::video::is_magi2_model(&m) {
+            if m.starts_with("imagewam") {
+                "wam".to_string()
+            } else if m == "minimax-h3" || m == "h3" || m == "pi-h3" || crate::handlers::video::is_magi2_model(&m) {
                 "video".to_string()
             } else if m == "searxng" {
                 "search".to_string()
@@ -296,6 +298,7 @@ pub(super) async fn handle_task_submit(
             }
         });
     let modality = match raw_modality.as_str() {
+        "robotics" | "world_action_model" | "world-action-model" => "wam".to_string(),
         "realtime_h3" | "h3" | "minimax-h3" | "magi-2" | "magi2" | "video_gen" => "video".to_string(),
         "searxng" | "web_search" => "search".to_string(),
         "agent_reach" | "agent-reach" | "agent-search" | "web_read" => "agent_search".to_string(),
@@ -303,13 +306,13 @@ pub(super) async fn handle_task_submit(
     };
     if !matches!(
         modality.as_str(),
-        "llm" | "vlm" | "asr" | "tts" | "video" | "search" | "agent_search"
+        "llm" | "vlm" | "asr" | "tts" | "wam" | "video" | "search" | "agent_search"
     ) {
         let _ = out_tx.send(rpc_err(
             req_id,
             OaspErrorCode::UnsupportedModality,
             format!(
-                "modality '{modality}' is not supported on this OASP worker (supported: 'llm', 'vlm', 'asr', 'tts', 'video', 'search', 'agent_search')"
+                "modality '{modality}' is not supported on this OASP worker (supported: 'llm', 'vlm', 'asr', 'tts', 'wam', 'video', 'search', 'agent_search')"
             ),
             None,
         ));
@@ -383,6 +386,36 @@ pub(super) async fn handle_task_submit(
                 return;
             }
         }
+    } else {
+        None
+    };
+
+    let wam_payload = if modality == "wam" {
+        let src = params.get("input").filter(|v| v.is_object()).unwrap_or(&params);
+        let mut obj = src.as_object().cloned().unwrap_or_default();
+        if let Some(m) = params.get("model").and_then(Value::as_str) {
+            obj.entry("model".to_string()).or_insert_with(|| json!(m));
+        }
+        for key in ["prompt", "proprio", "head_b64", "left_wrist_b64", "right_wrist_b64", "tiled_image_b64", "image_b64", "steps", "seed"] {
+            if !obj.contains_key(key) {
+                if let Some(v) = params.get(key) {
+                    obj.insert(key.to_string(), v.clone());
+                }
+            }
+        }
+        let has_image = obj.contains_key("head_b64")
+            || obj.contains_key("tiled_image_b64")
+            || obj.contains_key("image_b64");
+        if !has_image || !obj.contains_key("prompt") {
+            let _ = out_tx.send(rpc_err(
+                req_id,
+                OaspErrorCode::InvalidParams,
+                "modality 'wam' requires 'prompt' and camera image ('head_b64'+'left_wrist_b64'+'right_wrist_b64' or 'tiled_image_b64')",
+                None,
+            ));
+            return;
+        }
+        Some(Value::Object(obj))
     } else {
         None
     };
@@ -726,7 +759,9 @@ pub(super) async fn handle_task_submit(
     let preemptible = resolved_sched.preemptible;
     let sched_source = resolved_sched.source;
 
-    let replica_id = if modality == "video" {
+    let replica_id = if modality == "wam" {
+        "imagewam-mlx-0".to_string()
+    } else if modality == "video" {
         if crate::handlers::video::is_magi2_model(&model) {
             "magi2-nvfp4-ep4".to_string()
         } else {
@@ -937,6 +972,15 @@ pub(super) async fn handle_task_submit(
             return;
         }
 
+        if modality_exec == "wam" {
+            let mut payload = wam_payload.unwrap_or_else(|| json!({}));
+            if let Some(obj) = payload.as_object_mut() {
+                obj.entry("model".to_string()).or_insert_with(|| json!(model_exec));
+            }
+            run_oasp_wam_task(&st_exec, &tid_exec, model_exec, payload, t_submit).await;
+            return;
+        }
+
         if modality_exec == "video" {
             let mut payload = video_payload.unwrap_or_else(|| json!({}));
             if let Some(obj) = payload.as_object_mut() {
@@ -1025,7 +1069,11 @@ pub(super) async fn handle_task_submit(
 
         // ADR 0005 multi-upstream cluster routing with lazy-load `task.queued` (`loading_model`)
         // and Mode A contention-deferral events.
-        let prefer_kdn_pair = st_exec.kdn_router.has_kdn_prefill_pair(&model_exec).await;
+        let is_elastic = match st_exec.cluster.as_ref() {
+            Some(c) => c.is_elastic_model(&model_exec).await,
+            None => false,
+        };
+        let prefer_kdn_pair = !is_elastic && st_exec.kdn_router.has_kdn_prefill_pair(&model_exec).await;
         if !prefer_kdn_pair {
         if let Some(cluster) = st_exec.cluster.as_ref().cloned() {
             if cluster.routes_model(&model_exec).await {

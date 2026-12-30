@@ -334,6 +334,27 @@ async fn handle_hello(
         }
     }
 
+    if let Some(base_url) = crate::handlers::robotics::imagewam_upstream_url() {
+        for m in crate::handlers::robotics::probe_imagewam_models(&base_url).await {
+            if let Some(mid) = m.get("id").and_then(Value::as_str) {
+                if seen_models.insert(mid.to_string()) {
+                    models.push(json!({
+                        "id": mid,
+                        "modality": "wam",
+                        "state": m.get("state").and_then(Value::as_str).unwrap_or("loaded"),
+                        "backend": "imagewam-mlx",
+                        "backbone": m.get("backbone").cloned().unwrap_or(Value::Null),
+                        "action_dim": m.get("action_dim").and_then(Value::as_u64).unwrap_or(14),
+                        "action_horizon": m.get("action_horizon").and_then(Value::as_u64).unwrap_or(16),
+                        "quant": m.get("quant").and_then(Value::as_str).unwrap_or("q8"),
+                        "default_class": "control",
+                        "endpoints": ["/v1/oasp/ws", "/v1/robotics/predict_action", "/v1/robotics/encode_prompt"],
+                    }));
+                }
+            }
+        }
+    }
+
     if let Some(base_url) = crate::handlers::video::h3_upstream_url() {
         if crate::handlers::video::probe_h3_health(&base_url).await {
             if seen_models.insert("minimax-h3".to_string()) {

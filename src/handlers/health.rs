@@ -425,6 +425,24 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
             }
         }
     }
+    if let Some(base_url) = crate::handlers::robotics::imagewam_upstream_url() {
+        for m in crate::handlers::robotics::probe_imagewam_models(&base_url).await {
+            if let Some(id) = m.get("id").and_then(|v| v.as_str()) {
+                if !seen_ids.contains_key(id) {
+                    seen_ids.insert(id.to_string(), data.len());
+                    let mut entry = m.clone();
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.entry("name").or_insert_with(|| serde_json::json!(id));
+                        obj.entry("created").or_insert_with(|| serde_json::json!(now));
+                        obj.entry("backend").or_insert_with(|| serde_json::json!("imagewam-mlx"));
+                        obj.entry("input_modalities").or_insert_with(|| serde_json::json!(["image", "text", "proprio"]));
+                        obj.entry("output_modalities").or_insert_with(|| serde_json::json!(["action"]));
+                    }
+                    data.push(entry);
+                }
+            }
+        }
+    }
     if let Some(base_url) = crate::handlers::video::h3_upstream_url() {
         if crate::handlers::video::probe_h3_health(&base_url).await {
             let id = "minimax-h3";

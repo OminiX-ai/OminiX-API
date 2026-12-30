@@ -166,7 +166,7 @@ pub async fn chat_completions(
             .sglang_router
             .as_ref()
             .is_some_and(|r| r.routes_model(&model_name))
-            || state.kdn_router.has_kdn_prefill_pair(&model_name).await;
+            || (!cluster.is_elastic_model(&model_name).await && state.kdn_router.has_kdn_prefill_pair(&model_name).await);
         if !claimed_by_sglang && cluster.is_model_rejected(&model_name).await {
             crate::error::render_error(
                 res,

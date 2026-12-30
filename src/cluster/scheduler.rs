@@ -715,6 +715,20 @@ impl ClusterScheduler {
     }
 
     /// Check whether this cluster scheduler claims a given `model_name` for remote routing.
+    /// True when `model_name` resolves to a dynamically managed elastic cluster model
+    /// (e.g. `PAT-orchestrator`, `Qwen4-35B-A3B`) rather than the primary static KDN model.
+    pub async fn is_elastic_model(&self, model_name: &str) -> bool {
+        let st = self.inner.read().await;
+        let Some(canonical) = st.resolve_remote_model_id(model_name) else {
+            return false;
+        };
+        st.config
+            .models
+            .iter()
+            .find(|m| m.enabled && m.model_id == canonical)
+            .is_some_and(|m| !m.is_primary_distributed && m.static_upstreams.is_empty() && !m.launch_cmd.is_empty())
+    }
+
     pub async fn routes_model(&self, model_name: &str) -> bool {
         self.inner
             .read()
