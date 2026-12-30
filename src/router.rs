@@ -231,6 +231,33 @@ pub fn build_router(state: AppState) -> Router {
                 .push(Router::with_path("chat/completions").post(handlers::chat::chat_completions))
                 .push(Router::with_path("images/generations").post(handlers::image::images_generations))
                 .push(
+                    Router::with_path("videos")
+                        .push(Router::with_path("generations").post(handlers::video::videos_generations))
+                        .push(Router::with_path("files/{**path}").get(handlers::video::videos_file_content)),
+                )
+                .push(
+                    Router::with_path("search")
+                        .push(
+                            Router::new()
+                                .get(handlers::search::searxng_search)
+                                .post(handlers::search::searxng_search),
+                        )
+                        .push(
+                            Router::with_path("searxng")
+                                .get(handlers::search::searxng_search)
+                                .post(handlers::search::searxng_search),
+                        ),
+                )
+                .push(Router::with_path("agent-search").post(handlers::search::agent_reach_search))
+                .push(
+                    Router::with_path("agent-reach")
+                        .push(Router::with_path("channels").get(handlers::search::agent_reach_channels))
+                        .push(Router::with_path("doctor").get(handlers::search::agent_reach_doctor))
+                        .push(Router::with_path("search").post(handlers::search::agent_reach_search))
+                        .push(Router::with_path("read").post(handlers::search::agent_reach_read))
+                        .push(Router::with_path("action").post(handlers::search::agent_reach_action)),
+                )
+                .push(
                     Router::with_path("responses")
                         .push(
                             Router::new()
@@ -431,6 +458,35 @@ pub fn build_router(state: AppState) -> Router {
                 )
                 // Images
                 .push(Router::with_path("images/generations").post(handlers::image::images_generations))
+                // Video (MiniMax-H3)
+                .push(
+                    Router::with_path("videos")
+                        .push(Router::with_path("generations").post(handlers::video::videos_generations))
+                        .push(Router::with_path("files/{**path}").get(handlers::video::videos_file_content)),
+                )
+                // Search (SearXNG) & Agent Search (Agent-Reach)
+                .push(
+                    Router::with_path("search")
+                        .push(
+                            Router::new()
+                                .get(handlers::search::searxng_search)
+                                .post(handlers::search::searxng_search),
+                        )
+                        .push(
+                            Router::with_path("searxng")
+                                .get(handlers::search::searxng_search)
+                                .post(handlers::search::searxng_search),
+                        ),
+                )
+                .push(Router::with_path("agent-search").post(handlers::search::agent_reach_search))
+                .push(
+                    Router::with_path("agent-reach")
+                        .push(Router::with_path("channels").get(handlers::search::agent_reach_channels))
+                        .push(Router::with_path("doctor").get(handlers::search::agent_reach_doctor))
+                        .push(Router::with_path("search").post(handlers::search::agent_reach_search))
+                        .push(Router::with_path("read").post(handlers::search::agent_reach_read))
+                        .push(Router::with_path("action").post(handlers::search::agent_reach_action)),
+                )
                 // .push(Router::with_path("images/generations/ascend").post(handlers::image::images_generations_ascend))
                 // VLM
                 .push(Router::with_path("vlm/completions").post(handlers::vlm::vlm_completions))

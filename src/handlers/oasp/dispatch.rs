@@ -334,6 +334,83 @@ async fn handle_hello(
         }
     }
 
+    if let Some(base_url) = crate::handlers::video::h3_upstream_url() {
+        if crate::handlers::video::probe_h3_health(&base_url).await {
+            if seen_models.insert("minimax-h3".to_string()) {
+                models.push(json!({
+                    "id": "minimax-h3",
+                    "modality": "video",
+                    "state": "loaded",
+                    "backend": "minimax-h3-mlx",
+                    "tp_size": 4,
+                    "default_class": "batch",
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["video", "audio"],
+                    "endpoints": ["/v1/oasp/ws", "/v1/videos/generations", "/v1/videos/files/{path}"],
+                }));
+            }
+        }
+    }
+
+    if crate::handlers::video::magi2_configured() {
+        if seen_models.insert("magi-2".to_string()) {
+            let loaded = match crate::handlers::video::magi2_upstream_url() {
+                Some(u) => crate::handlers::video::probe_magi2_health(&u).await,
+                None => false,
+            };
+            models.push(json!({
+                "id": "magi-2",
+                "modality": "video",
+                "state": if loaded { "loaded" } else { "on_demand" },
+                "backend": "magi2-mlx",
+                "tp_size": 4,
+                "default_class": "batch",
+                "input_modalities": ["text", "image", "audio", "video"],
+                "output_modalities": ["video", "audio"],
+                "endpoints": ["/v1/oasp/ws", "/v1/videos/generations", "/v1/videos/files/{path}"],
+            }));
+        }
+    }
+
+    if let Some(base_url) = crate::handlers::search::searxng_upstream_url() {
+        if crate::handlers::search::probe_searxng_health(&base_url).await {
+            if seen_models.insert("searxng".to_string()) {
+                models.push(json!({
+                    "id": "searxng",
+                    "modality": "search",
+                    "state": "loaded",
+                    "backend": "searxng",
+                    "default_class": "agent",
+                    "endpoints": ["/v1/oasp/ws", "/v1/search", "/v1/search/searxng"],
+                }));
+            }
+        }
+    }
+
+    if let Some(base_url) = crate::handlers::search::agent_reach_upstream_url() {
+        if let Some(channels) = crate::handlers::search::probe_agent_reach_health(&base_url).await {
+            if seen_models.insert("agent-reach".to_string()) {
+                models.push(json!({
+                    "id": "agent-reach",
+                    "modality": "agent_search",
+                    "state": "loaded",
+                    "backend": "agent-reach-api",
+                    "channels": channels,
+                    "default_class": "agent",
+                    "endpoints": [
+                        "/v1/oasp/ws",
+                        "/v1/agent-reach/search",
+                        "/v1/agent-reach/read",
+                        "/v1/agent-reach/action",
+                        "/v1/agent-reach/channels",
+                        "/v1/agent-reach/doctor",
+                        "/v1/agent-search"
+                    ],
+                }));
+            }
+        }
+    }
+
     let _ = out_tx.send(rpc_ok(
         id.unwrap_or(Value::Null),
         json!({

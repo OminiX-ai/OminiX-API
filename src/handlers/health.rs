@@ -425,6 +425,110 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
             }
         }
     }
+    if let Some(base_url) = crate::handlers::video::h3_upstream_url() {
+        if crate::handlers::video::probe_h3_health(&base_url).await {
+            let id = "minimax-h3";
+            if !seen_ids.contains_key(id) {
+                seen_ids.insert(id.to_string(), data.len());
+                data.push(serde_json::json!({
+                    "id": id,
+                    "name": id,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "ominix-cluster",
+                    "type": "video",
+                    "state": "loaded",
+                    "replicas": 1,
+                    "tp_size": 4,
+                    "aliases": ["h3", "MiniMax-H3", "pi-h3"],
+                    "backend": "minimax-h3-mlx",
+                    "input_modalities": ["text", "image"],
+                    "output_modalities": ["video", "audio"],
+                    "endpoints": ["/v1/videos/generations", "/videos/generations", "/v1/videos/files/{path}", "/v1/oasp/ws"]
+                }));
+            }
+        }
+    }
+    if crate::handlers::video::magi2_configured() {
+        let id = "magi-2";
+        if !seen_ids.contains_key(id) {
+            let loaded = match crate::handlers::video::magi2_upstream_url() {
+                Some(u) => crate::handlers::video::probe_magi2_health(&u).await,
+                None => false,
+            };
+            seen_ids.insert(id.to_string(), data.len());
+            data.push(serde_json::json!({
+                "id": id,
+                "name": id,
+                "object": "model",
+                "created": now,
+                "owned_by": "ominix-cluster",
+                "type": "video",
+                "state": if loaded { "loaded" } else { "on_demand" },
+                "replicas": 1,
+                "tp_size": 4,
+                "aliases": ["MAGI-2", "magi2", "magi-2-nvfp4"],
+                "backend": "magi2-mlx",
+                "input_modalities": ["text", "image", "audio", "video"],
+                "output_modalities": ["video", "audio"],
+                "endpoints": ["/v1/videos/generations", "/videos/generations", "/v1/videos/files/{path}", "/v1/oasp/ws"]
+            }));
+        }
+    }
+    if let Some(base_url) = crate::handlers::search::searxng_upstream_url() {
+        if crate::handlers::search::probe_searxng_health(&base_url).await {
+            let id = "searxng";
+            if !seen_ids.contains_key(id) {
+                seen_ids.insert(id.to_string(), data.len());
+                data.push(serde_json::json!({
+                    "id": id,
+                    "name": id,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "ominix-cluster",
+                    "type": "search",
+                    "state": "loaded",
+                    "replicas": 1,
+                    "backend": "searxng",
+                    "input_modalities": ["text"],
+                    "output_modalities": ["json"],
+                    "endpoints": ["/v1/search", "/search", "/v1/search/searxng", "/v1/oasp/ws"]
+                }));
+            }
+        }
+    }
+    if let Some(base_url) = crate::handlers::search::agent_reach_upstream_url() {
+        if let Some(channels) = crate::handlers::search::probe_agent_reach_health(&base_url).await {
+            let id = "agent-reach";
+            if !seen_ids.contains_key(id) {
+                seen_ids.insert(id.to_string(), data.len());
+                data.push(serde_json::json!({
+                    "id": id,
+                    "name": id,
+                    "object": "model",
+                    "created": now,
+                    "owned_by": "ominix-cluster",
+                    "type": "agent_search",
+                    "state": "loaded",
+                    "replicas": 1,
+                    "aliases": ["agent-search"],
+                    "backend": "agent-reach-api",
+                    "channels": channels,
+                    "input_modalities": ["text"],
+                    "output_modalities": ["json"],
+                    "endpoints": [
+                        "/v1/agent-reach/search",
+                        "/v1/agent-reach/read",
+                        "/v1/agent-reach/action",
+                        "/v1/agent-reach/channels",
+                        "/v1/agent-reach/doctor",
+                        "/v1/agent-search",
+                        "/v1/oasp/ws"
+                    ]
+                }));
+            }
+        }
+    }
     if let Some(ref id) = status.vlm {
         if !seen_ids.contains_key(id) && allow_local(id).await {
             seen_ids.insert(id.clone(), data.len());

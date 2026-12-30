@@ -16,7 +16,7 @@ use crate::state::AppState;
 use super::dispatch::handle_oasp_frame;
 use super::types::PrincipalContext;
 
-fn principal_from_request(req: &Request) -> PrincipalContext {
+pub(crate) fn principal_from_request(req: &Request) -> PrincipalContext {
     if let Some(p) = req
         .headers()
         .get("x-ominix-principal")
