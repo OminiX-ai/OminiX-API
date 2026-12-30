@@ -284,6 +284,8 @@ pub fn build_router(state: AppState) -> Router {
                         .push(Router::with_path("read").post(handlers::search::agent_reach_read))
                         .push(Router::with_path("action").post(handlers::search::agent_reach_action)),
                 )
+                .push(Router::with_path("robotics/predict_action").post(handlers::robotics::predict_action))
+                .push(Router::with_path("robotics/encode_prompt").post(handlers::robotics::encode_prompt))
                 .push(
                     Router::with_path("responses")
                         .push(
@@ -338,6 +340,8 @@ pub fn build_router(state: AppState) -> Router {
                 )
                 // Chat & Stateful Responses / ADR 0002 Session Protocol
                 .push(Router::with_path("chat/completions").post(handlers::chat::chat_completions))
+                .push(Router::with_path("robotics/predict_action").post(handlers::robotics::predict_action))
+                .push(Router::with_path("robotics/encode_prompt").post(handlers::robotics::encode_prompt))
                 .push(
                     Router::with_path("responses")
                         .push(

@@ -13,6 +13,71 @@ use crate::types::{TranscriptionRequest, TranscriptionResponse};
 
 use super::super::{AudioChunk, InferenceRequest, ModelStatus};
 
+// MLX's allocator cache is process-wide. The gateway serializes MLX inference
+// on this thread. Keep the TTS cache bounded even inside a multi-sentence
+// request, then restore the previous setting before dispatching another model.
+struct TtsCacheScope {
+    previous: usize,
+}
+
+impl TtsCacheScope {
+    fn enter() -> Option<Self> {
+        const TARGET: usize = 2 * 1024 * 1024 * 1024;
+        let mut previous = 0;
+        if unsafe { mlx_sys::mlx_set_cache_limit(&mut previous, TARGET) } != 0 {
+            tracing::warn!("Could not limit the MLX cache for speech synthesis");
+            return None;
+        }
+        let scope = Self { previous };
+        // This API returns the old limit while setting the new one. Restore
+        // stricter limits immediately, before any inference work is submitted.
+        if previous <= TARGET {
+            drop(scope);
+            return None;
+        }
+        Some(scope)
+    }
+}
+
+impl Drop for TtsCacheScope {
+    fn drop(&mut self) {
+        let mut replaced = 0;
+        if unsafe { mlx_sys::mlx_set_cache_limit(&mut replaced, self.previous) } != 0 {
+            tracing::warn!("Could not restore the MLX cache limit after speech synthesis");
+        }
+    }
+}
+
+#[test]
+fn tts_cache_scope_restores_limits_on_return_and_error() {
+    // This is the only allocator-limit test in this binary. Restore the caller's
+    // limit even if an assertion fails, and never allocate a model here.
+    fn replace_limit(limit: usize) -> usize {
+        let mut previous = 0;
+        assert_eq!(unsafe { mlx_sys::mlx_set_cache_limit(&mut previous, limit) }, 0);
+        previous
+    }
+    const GIB: usize = 1 << 30;
+    let _reset = TtsCacheScope { previous: replace_limit(8 * GIB) };
+    {
+        let _outer = TtsCacheScope::enter().unwrap();
+        assert_eq!(replace_limit(2 * GIB), 2 * GIB);
+        assert!(TtsCacheScope::enter().is_none());
+        assert_eq!(replace_limit(2 * GIB), 2 * GIB);
+    }
+    assert_eq!(replace_limit(8 * GIB), 8 * GIB);
+    let early_return = || -> Result<(), ()> {
+        let _scope = TtsCacheScope::enter().unwrap();
+        Err(())
+    };
+    assert!(early_return().is_err());
+    assert_eq!(replace_limit(GIB), 8 * GIB);
+    assert!(TtsCacheScope::enter().is_none());
+    assert_eq!(replace_limit(0), GIB);
+    assert!(TtsCacheScope::enter().is_none());
+    assert_eq!(replace_limit(0), 0);
+}
+
 /// One transcription waiting to be served, with the caller to reply to.
 struct PendingTranscribe {
     request: TranscriptionRequest,
@@ -495,6 +560,7 @@ pub fn inference_thread(
 
             // Qwen3-TTS (serialized through the same queue as ASR/LLM)
             InferenceRequest::Qwen3Tts(tts_request) => {
+                let _cache_scope = TtsCacheScope::enter();
                 qwen3_tts.handle(tts_request);
             }
             // Periodic keep-warm so the first ASR after idle isn't cold.

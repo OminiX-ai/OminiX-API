@@ -947,7 +947,85 @@ pub(super) async fn run_local_oasp_tts_task(
     }
 }
 
-/// Execute an OASP `modality: "video"` (MiniMax-H3 / MAGI-2) task
+/// Execute an OASP `modality: "wam"` (World Action Model) task via `IMAGEWAM_UPSTREAM_URL`.
+pub(super) async fn run_oasp_wam_task(
+    state: &AppState,
+    task_id: &str,
+    model: String,
+    payload: Value,
+    t_submit: Instant,
+) {
+    match crate::handlers::robotics::call_predict_action(&payload).await {
+        Ok(res) => {
+            let action = res.get("action").cloned().unwrap_or_else(|| json!([]));
+            let action_dim = res.get("action_dim").and_then(Value::as_u64).unwrap_or(14);
+            let horizon = res.get("horizon").and_then(Value::as_u64).unwrap_or(16);
+            let infer_ms = res.get("infer_ms").and_then(Value::as_f64).unwrap_or(0.0);
+            let prompt_ms = res.get("prompt_ms").and_then(Value::as_f64).unwrap_or(0.0);
+            let backbone = res.get("backbone").and_then(Value::as_str).unwrap_or("");
+            let quant = res.get("quant").and_then(Value::as_str).unwrap_or("q8");
+            let steps = res.get("steps").and_then(Value::as_u64).unwrap_or(10);
+            let resolved_model = res
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or(&model)
+                .to_string();
+
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({
+                        "type": "task.delta",
+                        "kind": "action_chunk",
+                        "action": action,
+                        "action_dim": action_dim,
+                        "horizon": horizon,
+                        "infer_ms": infer_ms,
+                    }),
+                )
+                .await;
+
+            let total_ms = t_submit.elapsed().as_millis() as u64;
+            state
+                .oasp_runtime
+                .emit_task_event(
+                    task_id,
+                    json!({
+                        "type": "task.completed",
+                        "status": "completed",
+                        "modality": "wam",
+                        "model": resolved_model,
+                        "backbone": backbone,
+                        "quant": quant,
+                        "steps": steps,
+                        "action": action,
+                        "action_dim": action_dim,
+                        "horizon": horizon,
+                        "infer_ms": infer_ms,
+                        "prompt_ms": prompt_ms,
+                        "output": [{
+                            "type": "action_chunk",
+                            "action": action,
+                            "action_dim": action_dim,
+                            "horizon": horizon,
+                        }],
+                        "timing": { "ttft_ms": total_ms, "total_ms": total_ms },
+                    }),
+                )
+                .await;
+            state
+                .oasp_runtime
+                .on_task_terminal(state, task_id, "completed")
+                .await;
+        }
+        Err((code, msg)) => {
+            emit_classified_failure(state, task_id, code, "", &format!("ImageWAM failed: {msg}")).await;
+        }
+    }
+}
+
+/// Execute an OASP `modality: "video"` (MiniMax-H3) task via `H3_UPSTREAM_URL`
 /// with strict OASP priority queueing and GPU contention deferral behind active `dsv41-serve` slots.
 pub(super) async fn run_oasp_video_task(
     state: &AppState,
