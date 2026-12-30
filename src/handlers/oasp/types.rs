@@ -766,3 +766,88 @@ pub fn apply_schedule_headers(
         }
     }
 }
+
+/// Inject the authoritative, Principal-clamped OASP schedule into `body["x_ominix_schedule"]`
+/// while preserving any caller-supplied deadline/task metadata fields (`ttft_deadline_ms`,
+/// `completion_deadline_ms`, `deadline_policy`, `task_id`) from `schedule` or `x_ominix_schedule`.
+pub fn inject_resolved_schedule(body: &mut Value, sched: &ResolvedSchedule) {
+    let Some(root) = body.as_object_mut() else {
+        return;
+    };
+    let mut merged = serde_json::Map::new();
+    for key in ["schedule", "x_ominix_schedule"] {
+        if let Some(src) = root.get(key).and_then(Value::as_object) {
+            for (k, v) in src {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    merged.insert("class".to_string(), json!(sched.class));
+    merged.insert("priority".to_string(), json!(sched.priority));
+    merged.insert("preemptible".to_string(), json!(sched.preemptible));
+    root.remove("schedule");
+    root.insert("x_ominix_schedule".to_string(), Value::Object(merged));
+}
+
+/// JSON-byte variant of [`inject_resolved_schedule`] for raw HTTP proxy forwarding
+/// (`/v1/chat/completions` -> `dsv41-serve` / cluster / KDN upstreams).
+pub fn inject_resolved_schedule_bytes(raw: Vec<u8>, sched: &ResolvedSchedule) -> Vec<u8> {
+    let Ok(mut val) = serde_json::from_slice::<Value>(&raw) else {
+        return raw;
+    };
+    if !val.is_object() {
+        return raw;
+    }
+    inject_resolved_schedule(&mut val, sched);
+    serde_json::to_vec(&val).unwrap_or(raw)
+}
+
+#[cfg(test)]
+mod schedule_inject_tests {
+    use super::*;
+
+    #[test]
+    fn inject_resolved_schedule_merges_and_enforces_clamped_priority() {
+        let mut body = json!({
+            "model": "DeepSeek-V4.1-Flash-1214-oQ4e-ngram-mtp",
+            "messages": [{"role": "user", "content": "hi"}],
+            "schedule": {
+                "class": "interactive",
+                "priority": 255,
+                "ttft_deadline_ms": 1500,
+                "deadline_policy": "drop_if_missed"
+            }
+        });
+        let clamped_sched = ResolvedSchedule {
+            class: "agent".to_string(),
+            priority: 140,
+            preemptible: false,
+            clamped: true,
+            source: "client",
+        };
+        inject_resolved_schedule(&mut body, &clamped_sched);
+        assert!(body.get("schedule").is_none());
+        let xs = body.get("x_ominix_schedule").expect("x_ominix_schedule");
+        assert_eq!(xs["class"], "agent");
+        assert_eq!(xs["priority"], 140);
+        assert_eq!(xs["preemptible"], false);
+        assert_eq!(xs["ttft_deadline_ms"], 1500);
+        assert_eq!(xs["deadline_policy"], "drop_if_missed");
+
+        let raw = serde_json::to_vec(&json!({"model": "m", "messages": []})).unwrap();
+        let out = inject_resolved_schedule_bytes(
+            raw,
+            &ResolvedSchedule {
+                class: "batch".to_string(),
+                priority: 80,
+                preemptible: true,
+                clamped: false,
+                source: "client",
+            },
+        );
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["x_ominix_schedule"]["class"], "batch");
+        assert_eq!(parsed["x_ominix_schedule"]["priority"], 80);
+        assert_eq!(parsed["x_ominix_schedule"]["preemptible"], true);
+    }
+}

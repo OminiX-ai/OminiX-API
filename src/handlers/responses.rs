@@ -707,13 +707,13 @@ async fn try_acquire_cluster_for_responses(
     let sched_class = body
         .pointer("/x_ominix_schedule/class")
         .and_then(Value::as_str)
-        .unwrap_or("interactive")
+        .unwrap_or("agent")
         .to_string();
     let priority = body
         .pointer("/x_ominix_schedule/priority")
         .and_then(Value::as_u64)
         .map(|p| p.min(255) as u8)
-        .unwrap_or(220);
+        .unwrap_or(140);
     let opts = crate::cluster::AcquireOptions {
         prefix_key,
         preferred_replica_id: None,
@@ -739,6 +739,11 @@ pub async fn responses_create(
             tracing::error!("Failed to parse /v1/responses body: {}", e);
             StatusError::bad_request()
         })?;
+
+    let http_sched =
+        crate::handlers::oasp::types::resolve_http_schedule(req, Some(&body), "llm");
+    crate::handlers::oasp::types::inject_resolved_schedule(&mut body, &http_sched);
+    crate::handlers::oasp::types::apply_schedule_headers(res, &http_sched, 0, None);
 
     let is_streaming = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
 

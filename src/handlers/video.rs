@@ -533,6 +533,10 @@ pub async fn call_h3_generate_scheduled(
         .unwrap_or_else(|| "minimax-h3".to_string());
     obj.remove("schedule");
     obj.remove("x_ominix_schedule");
+    // Cooperative step-level GPU yield in h3-daemon for preemptible/batch video requests.
+    let default_yield_on_llm = sched.preemptible || sched.priority < 110;
+    obj.entry("yield_on_llm".to_string())
+        .or_insert_with(|| json!(default_yield_on_llm));
 
     // 1. Acquire single-GPU H3 slot in strict OASP priority order
     let (_permit, queue_wait_ms) = h3_priority_gate().acquire(sched.priority).await;
