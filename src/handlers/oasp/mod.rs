@@ -29,6 +29,10 @@ pub use oasp_sdk::{
 };
 #[allow(unused_imports)]
 pub use runtime::{build_oasp_engine_state, OaspRuntime, OaspRuntimeStats, OaspTraceSummary};
+pub use task::{
+    oasp_task_cancel, oasp_task_get, oasp_tasks_create, oasp_tasks_list, submit_video_job_http,
+    videos_cancel_job, videos_create_async, videos_get_job,
+};
 pub use transport::{oasp_ws, resolve_oasp_socket_path};
 #[cfg(unix)]
 pub use transport::spawn_oasp_uds_listener;
