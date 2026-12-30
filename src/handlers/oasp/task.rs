@@ -6,11 +6,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use oasp_sdk::OaspErrorCode;
+use salvo::http::StatusCode;
+use salvo::prelude::*;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use crate::backend::{extract_prefix_key_from_oasp, KdnRouteRequest};
 use crate::cluster::{AcquireOptions, AdmissionEventCallback, AdmissionStatus};
+use crate::error::render_error;
+use crate::handlers::helpers::get_state;
 use crate::handlers::responses::should_use_upstream;
 use crate::state::AppState;
 
@@ -411,7 +415,24 @@ pub(super) async fn handle_task_submit(
             "sr",
             "image",
             "image_b64",
+            "image_path",
             "response_format",
+            "resolution",
+            "aspect_ratio",
+            "seconds",
+            "duration",
+            "fps",
+            "teacache",
+            "sage_attn",
+            "sol_keep",
+            "upscale_ane",
+            "interp_fps",
+            "out_width",
+            "out_height",
+            "out_mp4",
+            "cond_path",
+            "reference_groups",
+            "ref_groups",
         ] {
             if !obj.contains_key(key) {
                 if let Some(v) = params.get(key) {
@@ -423,11 +444,15 @@ pub(super) async fn handle_task_submit(
             .get("prompt")
             .and_then(Value::as_str)
             .is_some_and(|s| !s.trim().is_empty());
-        if !has_prompt {
+        let has_cond = obj
+            .get("cond_path")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_prompt && !has_cond {
             let _ = out_tx.send(rpc_err(
                 req_id,
                 OaspErrorCode::InvalidParams,
-                "modality 'video' requires non-empty 'prompt' string",
+                "modality 'video' requires non-empty 'prompt' string or 'cond_path'",
                 None,
             ));
             return;
@@ -845,6 +870,7 @@ pub(super) async fn handle_task_submit(
     let admit_result = json!({
         "task_id": task_id,
         "modality": modality,
+        "model": model,
         "replica_id": replica_id,
         "state": "queued",
         "deduplicated": false,
@@ -1292,4 +1318,447 @@ pub(super) async fn handle_task_submit(
     if let Some(rec) = state.oasp_runtime.tasks.write().await.get_mut(&task_id) {
         rec.abort_handle = Some(handle.abort_handle());
     }
+}
+
+fn oasp_error_code_to_http(code: i64) -> StatusCode {
+    match code {
+        -32602 | -32030 | -32031 => StatusCode::BAD_REQUEST,
+        -32011 | -32012 | -32013 => StatusCode::NOT_FOUND,
+        -32014 => StatusCode::CONFLICT,
+        -32020 | -32021 => StatusCode::FORBIDDEN,
+        -32040 | -32041 => StatusCode::TOO_MANY_REQUESTS,
+        -32050 | -32051 => StatusCode::SERVICE_UNAVAILABLE,
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+
+fn inject_http_task_headers(req: &Request, params: &mut Value) {
+    let Some(obj) = params.as_object_mut() else {
+        return;
+    };
+    if !obj.contains_key("idempotency_key") {
+        if let Some(k) = req
+            .headers()
+            .get("idempotency-key")
+            .or_else(|| req.headers().get("x-idempotency-key"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("idempotency_key".to_string(), json!(k));
+        }
+    }
+    let hdr_class = req
+        .headers()
+        .get("x-ominix-class")
+        .or_else(|| req.headers().get("x-ominix-workload-class"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let hdr_prio = req
+        .headers()
+        .get("x-ominix-priority")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u8>().ok());
+    let hdr_preempt = req
+        .headers()
+        .get("x-ominix-preemptible")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        });
+    if hdr_class.is_some() || hdr_prio.is_some() || hdr_preempt.is_some() {
+        let sched = obj.entry("schedule".to_string()).or_insert_with(|| json!({}));
+        if let Some(so) = sched.as_object_mut() {
+            if let Some(c) = hdr_class {
+                so.entry("class".to_string()).or_insert_with(|| json!(c));
+            }
+            if let Some(p) = hdr_prio {
+                so.entry("priority".to_string()).or_insert_with(|| json!(p));
+            }
+            if let Some(pr) = hdr_preempt {
+                so.entry("preemptible".to_string())
+                    .or_insert_with(|| json!(pr));
+            }
+        }
+    }
+}
+
+pub(crate) fn build_task_snapshot(
+    rec: &TaskRecord,
+    after_seq: u64,
+    object_kind: &str,
+) -> Value {
+    let events: Vec<Value> = rec
+        .events
+        .iter()
+        .filter(|ev| ev["seq"].as_u64().unwrap_or(0) > after_seq)
+        .cloned()
+        .collect();
+
+    let mut snap = json!({
+        "id": rec.task_id,
+        "task_id": rec.task_id,
+        "object": object_kind,
+        "status": rec.state,
+        "state": rec.state,
+        "modality": rec.modality,
+        "model": rec.model,
+        "replica_id": rec.replica_id,
+        "class": rec.class,
+        "priority": rec.priority,
+        "created_at_ms": rec.created_at_ms,
+        "updated_at_ms": rec.updated_at_ms,
+        "ttft_ms": rec.ttft_ms,
+        "total_ms": rec.total_ms,
+        "earliest_seq": rec.earliest_seq,
+        "latest_seq": rec.next_seq,
+        "events": events,
+    });
+
+    if let Some(map) = snap.as_object_mut() {
+        if let Some(completed) = rec
+            .events
+            .iter()
+            .rev()
+            .find(|ev| ev.get("type").and_then(Value::as_str) == Some("task.completed"))
+        {
+            for key in [
+                "result",
+                "output",
+                "download_url",
+                "mp4_path",
+                "frames",
+                "clip_s",
+                "timing",
+                "usage",
+                "output_ctx_id",
+            ] {
+                if let Some(v) = completed.get(key) {
+                    map.insert(key.to_string(), v.clone());
+                }
+            }
+            if let Some(m) = completed.get("model").and_then(Value::as_str) {
+                map.insert("model".to_string(), json!(m));
+            }
+        }
+        if let Some(failed) = rec.events.iter().rev().find(|ev| {
+            matches!(
+                ev.get("type").and_then(Value::as_str),
+                Some("task.failed") | Some("task.deadline_missed")
+            )
+        }) {
+            map.insert(
+                "error".to_string(),
+                json!({
+                    "message": failed.get("message").and_then(Value::as_str).unwrap_or("task failed"),
+                    "code": failed.get("code"),
+                    "error_code": failed.get("error_code"),
+                    "status": failed.get("status"),
+                }),
+            );
+        }
+        if let Some(cancelled) = rec
+            .events
+            .iter()
+            .rev()
+            .find(|ev| ev.get("type").and_then(Value::as_str) == Some("task.cancelled"))
+        {
+            if let Some(r) = cancelled.get("reason") {
+                map.insert("cancel_reason".to_string(), r.clone());
+            }
+        }
+    }
+
+    snap
+}
+
+async fn submit_oasp_task_http_inner(
+    req: &Request,
+    depot: &mut Depot,
+    res: &mut Response,
+    mut params: Value,
+    object_kind: &'static str,
+    poll_prefix: &'static str,
+) -> Result<(), StatusError> {
+    let state = get_state(depot)?.clone();
+    let principal = super::transport::principal_from_request(req);
+    inject_http_task_headers(req, &mut params);
+
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    handle_task_submit(&state, &principal, params, json!(1), tx).await;
+
+    let Some(raw) = rx.recv().await else {
+        render_error(
+            res,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "OASP task submit produced no response",
+            "oasp_error",
+        );
+        return Ok(());
+    };
+    let rpc: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+    if let Some(err) = rpc.get("error") {
+        let code = err.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("OASP task submit failed");
+        render_error(res, oasp_error_code_to_http(code), msg, "oasp_task_error");
+        return Ok(());
+    }
+
+    let mut result = rpc.get("result").cloned().unwrap_or_else(|| json!({}));
+    let tid = result
+        .get("task_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let state_str = result
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("queued")
+        .to_string();
+    if let Some(map) = result.as_object_mut() {
+        map.insert("id".to_string(), json!(tid));
+        map.insert("object".to_string(), json!(object_kind));
+        map.insert("status".to_string(), json!(state_str));
+        if !tid.is_empty() {
+            map.insert("poll_url".to_string(), json!(format!("{poll_prefix}/{tid}")));
+        }
+    }
+    res.status_code(StatusCode::ACCEPTED);
+    res.render(Json(result));
+    Ok(())
+}
+
+/// Shared async video job submission helper (`POST /v1/videos` & `POST /v1/videos/generations` with `async: true`).
+pub async fn submit_video_job_http(
+    req: &Request,
+    depot: &mut Depot,
+    res: &mut Response,
+    mut payload: Value,
+) -> Result<(), StatusError> {
+    let Some(obj) = payload.as_object_mut() else {
+        render_error(
+            res,
+            StatusCode::BAD_REQUEST,
+            "request body must be a JSON object",
+            "invalid_request_error",
+        );
+        return Ok(());
+    };
+    obj.insert("modality".to_string(), json!("video"));
+    obj.entry("model".to_string())
+        .or_insert_with(|| json!("minimax-h3"));
+    obj.remove("async");
+    submit_oasp_task_http_inner(req, depot, res, payload, "video.job", "/v1/videos").await
+}
+
+/// `POST /v1/videos` (and `POST /videos`) — OpenAI/Sora-style async video job creation backed by shared `OaspRuntime`.
+#[handler]
+pub async fn videos_create_async(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<(), StatusError> {
+    let raw = req
+        .payload_with_max_size(32 * 1024 * 1024)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed reading async video request body: {}", e);
+            StatusError::bad_request()
+        })?;
+    let payload: Value = serde_json::from_slice(raw).map_err(|e| {
+        tracing::error!("Failed parsing async video request JSON: {}", e);
+        StatusError::bad_request()
+    })?;
+    submit_video_job_http(req, depot, res, payload).await
+}
+
+async fn get_task_http_inner(
+    req: &Request,
+    depot: &mut Depot,
+    res: &mut Response,
+    object_kind: &'static str,
+) -> Result<(), StatusError> {
+    let state = get_state(depot)?;
+    let principal = super::transport::principal_from_request(req);
+    let tid = req.param::<String>("id").unwrap_or_default();
+    let after_seq = req.query::<u64>("after_seq").unwrap_or(0);
+
+    let tasks = state.oasp_runtime.tasks.read().await;
+    match tasks.get(&tid) {
+        None => {
+            render_error(
+                res,
+                StatusCode::NOT_FOUND,
+                &format!("task_id '{tid}' not found"),
+                "not_found",
+            );
+        }
+        Some(rec) if !principal.can_access(&rec.owner_principal, &rec.shared_with) => {
+            render_error(
+                res,
+                StatusCode::FORBIDDEN,
+                &format!("permission denied for task_id '{tid}'"),
+                "permission_denied",
+            );
+        }
+        Some(rec) => {
+            res.render(Json(build_task_snapshot(rec, after_seq, object_kind)));
+        }
+    }
+    Ok(())
+}
+
+async fn cancel_task_http_inner(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+    object_kind: &'static str,
+) -> Result<(), StatusError> {
+    let state = get_state(depot)?.clone();
+    let principal = super::transport::principal_from_request(req);
+    let tid = req.param::<String>("id").unwrap_or_default();
+    let reason = req
+        .payload_with_max_size(64 * 1024)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "client_cancelled".to_string());
+
+    let perm = {
+        let tasks = state.oasp_runtime.tasks.read().await;
+        match tasks.get(&tid) {
+            None => Err((StatusCode::NOT_FOUND, format!("task_id '{tid}' not found"))),
+            Some(r) if !principal.can_access(&r.owner_principal, &r.shared_with) => Err((
+                StatusCode::FORBIDDEN,
+                format!("permission denied for task_id '{tid}'"),
+            )),
+            Some(_) => Ok(()),
+        }
+    };
+    if let Err((status, msg)) = perm {
+        render_error(res, status, &msg, "oasp_task_error");
+        return Ok(());
+    }
+
+    let _ = state.oasp_runtime.cancel_task(&state, &tid, &reason).await;
+    let state_str = state
+        .oasp_runtime
+        .tasks
+        .read()
+        .await
+        .get(&tid)
+        .map(|r| r.state.clone())
+        .unwrap_or_else(|| "cancelled".to_string());
+    res.render(Json(json!({
+        "id": tid,
+        "task_id": tid,
+        "object": object_kind,
+        "status": state_str,
+        "state": state_str,
+        "cancelled": state_str == "cancelled",
+    })));
+    Ok(())
+}
+
+/// `GET /v1/videos/{id}` (and `GET /videos/{id}`) — Poll a video job submitted via HTTP or OASP WS.
+#[handler]
+pub async fn videos_get_job(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<(), StatusError> {
+    get_task_http_inner(req, depot, res, "video.job").await
+}
+
+/// `DELETE /v1/videos/{id}` and `POST /v1/videos/{id}/cancel` — Cancel a video job and trigger GPU cleanup.
+#[handler]
+pub async fn videos_cancel_job(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<(), StatusError> {
+    cancel_task_http_inner(req, depot, res, "video.job").await
+}
+
+/// `POST /v1/oasp/tasks` (and `POST /oasp/tasks`) — Submit any OASP async task over HTTP (`202 Accepted`).
+#[handler]
+pub async fn oasp_tasks_create(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<(), StatusError> {
+    let raw = req
+        .payload_with_max_size(32 * 1024 * 1024)
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed reading OASP task request body: {}", e);
+            StatusError::bad_request()
+        })?;
+    let payload: Value = serde_json::from_slice(raw).map_err(|e| {
+        tracing::error!("Failed parsing OASP task request JSON: {}", e);
+        StatusError::bad_request()
+    })?;
+    submit_oasp_task_http_inner(req, depot, res, payload, "oasp.task", "/v1/oasp/tasks").await
+}
+
+/// `GET /v1/oasp/tasks` (and `GET /oasp/tasks`) — List recent OASP tasks visible to caller.
+#[handler]
+pub async fn oasp_tasks_list(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<(), StatusError> {
+    let state = get_state(depot)?;
+    let principal = super::transport::principal_from_request(req);
+    let mod_filter = req.query::<String>("modality");
+    let status_filter = req.query::<String>("status");
+    let limit = req.query::<usize>("limit").unwrap_or(50).clamp(1, 200);
+
+    let tasks = state.oasp_runtime.tasks.read().await;
+    let mut recs: Vec<&TaskRecord> = tasks
+        .values()
+        .filter(|r| principal.can_access(&r.owner_principal, &r.shared_with))
+        .filter(|r| mod_filter.as_deref().map_or(true, |m| r.modality == m))
+        .filter(|r| status_filter.as_deref().map_or(true, |s| r.state == s))
+        .collect();
+    recs.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms));
+    recs.truncate(limit);
+
+    let data: Vec<Value> = recs
+        .into_iter()
+        .map(|r| build_task_snapshot(r, r.next_seq, "oasp.task"))
+        .collect();
+    res.render(Json(json!({
+        "object": "list",
+        "data": data,
+    })));
+    Ok(())
+}
+
+/// `GET /v1/oasp/tasks/{id}` (and `GET /oasp/tasks/{id}`) — Poll any OASP task (submitted via HTTP or WS).
+#[handler]
+pub async fn oasp_task_get(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<(), StatusError> {
+    get_task_http_inner(req, depot, res, "oasp.task").await
+}
+
+/// `DELETE /v1/oasp/tasks/{id}` and `POST /v1/oasp/tasks/{id}/cancel` — Cancel any OASP task.
+#[handler]
+pub async fn oasp_task_cancel(
+    req: &mut Request,
+    depot: &mut Depot,
+    res: &mut Response,
+) -> Result<(), StatusError> {
+    cancel_task_http_inner(req, depot, res, "oasp.task").await
 }

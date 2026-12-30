@@ -1059,7 +1059,21 @@ pub(super) async fn run_oasp_video_task(
                 .await;
         }
         Err((code, msg)) => {
-            emit_classified_failure(state, task_id, code, "", &format!("H3 video failed: {msg}")).await;
+            tracing::error!(
+                "OASP video task {} (model={}) failed (status={}): {}",
+                task_id,
+                model,
+                code,
+                msg
+            );
+            emit_classified_failure(
+                state,
+                task_id,
+                code,
+                "",
+                &format!("{model} video failed: {msg}"),
+            )
+            .await;
         }
     }
 }

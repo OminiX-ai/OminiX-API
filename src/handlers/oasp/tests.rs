@@ -922,3 +922,261 @@ async fn oasp_sdk_rs_client_end_to_end_wire_parity() {
 
     worker.abort();
 }
+
+#[tokio::test]
+async fn oasp_http_async_jobs_share_task_id_with_ws_and_support_idempotency_acl_cancel() {
+    use salvo::conn::Acceptor;
+
+    assert_eq!(crate::handlers::video::magi2_generate_timeout_secs(), 2400);
+
+    let (tx, mut rx) = mpsc::channel::<InferenceRequest>(32);
+    let worker = tokio::spawn(async move {
+        while let Some(req) = rx.recv().await {
+            if let InferenceRequest::Chat {
+                request,
+                response_tx,
+            } = req
+            {
+                tokio::spawn(async move {
+                    let last = request
+                        .messages
+                        .last()
+                        .and_then(|m| m.content.as_ref())
+                        .map(|c| c.as_text().to_string())
+                        .unwrap_or_default();
+                    if last.contains("SLOW_CANCEL") {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                    let _ = response_tx.send(Ok(ChatCompletionResponse {
+                        id: "chatcmpl-http-test".into(),
+                        object: "chat.completion".into(),
+                        created: 1,
+                        model: request.model,
+                        choices: vec![ChatChoice {
+                            index: 0,
+                            message: ChatMessage {
+                                role: "assistant".into(),
+                                content: Some(MessageContent::Text(format!("reply:{last}"))),
+                                reasoning_content: None,
+                                tool_calls: None,
+                                tool_call_id: None,
+                            },
+                            finish_reason: "stop".into(),
+                        }],
+                        usage: ChatUsage {
+                            prompt_tokens: 4,
+                            completion_tokens: 3,
+                            total_tokens: 7,
+                        },
+                    }));
+                });
+            }
+        }
+    });
+
+    let state = test_state(tx, 64);
+    let router = crate::router::build_router(state.clone());
+    let acceptor = salvo::conn::TcpListener::new("127.0.0.1:0").bind().await;
+    let addr = acceptor
+        .holdings()
+        .first()
+        .expect("bound holding")
+        .local_addr
+        .clone()
+        .into_std()
+        .expect("std socket addr");
+    let base = format!("http://{addr}");
+    let srv = tokio::spawn(async move {
+        Server::new(acceptor).serve(router).await;
+    });
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    // 1. Submit via OASP RPC (same path as /v1/oasp/ws) and poll the SAME task_id over HTTP!
+    let ws_principal = PrincipalContext::local_default();
+    let ws_sub = call_inproc(
+        &state,
+        &ws_principal,
+        json!({
+            "jsonrpc": "2.0",
+            "id": "ws-1",
+            "method": "task.submit",
+            "params": {
+                "modality": "llm",
+                "model": "test-llm",
+                "input": "hello-from-ws"
+            }
+        }),
+    )
+    .await;
+    let ws_tid = ws_sub["result"]["task_id"]
+        .as_str()
+        .expect("ws task_id")
+        .to_string();
+
+    // Poll via GET /v1/oasp/tasks/{id} until completed
+    let mut completed_snap = Value::Null;
+    for _ in 0..40 {
+        let resp = http
+            .get(format!("{base}/v1/oasp/tasks/{ws_tid}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), 200);
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["id"], ws_tid);
+        assert_eq!(body["task_id"], ws_tid);
+        assert_eq!(body["object"], "oasp.task");
+        if body["status"] == "completed" {
+            completed_snap = body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(completed_snap["status"], "completed");
+    assert!(completed_snap["latest_seq"].as_u64().unwrap_or(0) >= 2);
+    // Same WS task_id is also queryable via GET /v1/videos/{id} (shared OaspRuntime!)
+    let video_lookup = http
+        .get(format!("{base}/v1/videos/{ws_tid}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(video_lookup.status().as_u16(), 200);
+    let v_body: Value = video_lookup.json().await.unwrap();
+    assert_eq!(v_body["id"], ws_tid);
+    assert_eq!(v_body["status"], "completed");
+
+    // Incremental after_seq query returns empty events when caught up
+    let latest = completed_snap["latest_seq"].as_u64().unwrap();
+    let delta_body: Value = http
+        .get(format!(
+            "{base}/v1/oasp/tasks/{ws_tid}?after_seq={latest}"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(delta_body["events"].as_array().unwrap().len(), 0);
+
+    // 2. Submit async task over HTTP POST /v1/oasp/tasks with Idempotency-Key + ACL
+    let sub1 = http
+        .post(format!("{base}/v1/oasp/tasks"))
+        .header("x-ominix-principal", "alice")
+        .header("idempotency-key", "idem-http-1")
+        .json(&json!({
+            "modality": "llm",
+            "model": "test-llm",
+            "input": "SLOW_CANCEL job"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub1.status().as_u16(), 202);
+    let j1: Value = sub1.json().await.unwrap();
+    let http_tid = j1["task_id"].as_str().expect("http task_id").to_string();
+    assert_eq!(j1["id"], http_tid);
+    assert_eq!(j1["poll_url"], format!("/v1/oasp/tasks/{http_tid}"));
+
+    // Duplicate POST with same Idempotency-Key returns same task_id!
+    let sub2 = http
+        .post(format!("{base}/v1/oasp/tasks"))
+        .header("x-ominix-principal", "alice")
+        .header("idempotency-key", "idem-http-1")
+        .json(&json!({
+            "modality": "llm",
+            "model": "test-llm",
+            "input": "SLOW_CANCEL job"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub2.status().as_u16(), 202);
+    let j2: Value = sub2.json().await.unwrap();
+    assert_eq!(j2["task_id"], http_tid);
+
+    // Bob cannot read Alice's task (403 Forbidden)
+    let forbidden = http
+        .get(format!("{base}/v1/oasp/tasks/{http_tid}"))
+        .header("x-ominix-principal", "bob")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status().as_u16(), 403);
+
+    // Alice cancels via DELETE /v1/oasp/tasks/{id}
+    let cancel_resp = http
+        .delete(format!("{base}/v1/oasp/tasks/{http_tid}"))
+        .header("x-ominix-principal", "alice")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cancel_resp.status().as_u16(), 200);
+    let cancel_body: Value = cancel_resp.json().await.unwrap();
+    assert_eq!(cancel_body["status"], "cancelled");
+    assert_eq!(cancel_body["cancelled"], true);
+
+    // Unknown task_id -> 404 Not Found on /v1/videos/{id}
+    let nf_v = http
+        .get(format!("{base}/v1/videos/tsk_does_not_exist"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nf_v.status().as_u16(), 404);
+
+    // 3. POST /v1/videos returns 202 Accepted with video.job object & forwards MAGI-2 fields
+    let v_sub = http
+        .post(format!("{base}/v1/videos"))
+        .header("x-ominix-class", "batch")
+        .json(&json!({
+            "model": "magi-2",
+            "prompt": "test native 720p",
+            "resolution": "720p",
+            "seconds": 8
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(v_sub.status().as_u16(), 202);
+    let v_admit: Value = v_sub.json().await.unwrap();
+    let v_tid = v_admit["task_id"].as_str().expect("video task_id").to_string();
+    assert_eq!(v_admit["object"], "video.job");
+    assert_eq!(v_admit["modality"], "video");
+    assert_eq!(v_admit["model"], "magi-2");
+    assert_eq!(v_admit["replica_id"], "magi2-nvfp4-ep4");
+    assert_eq!(v_admit["effective_schedule"]["class"], "batch");
+    assert_eq!(v_admit["poll_url"], format!("/v1/videos/{v_tid}"));
+
+    // 4. POST /v1/videos/generations with `"async": true` delegates cleanly to async video job
+    let vg_async = http
+        .post(format!("{base}/v1/videos/generations"))
+        .json(&json!({
+            "model": "magi-2",
+            "prompt": "test async flag",
+            "async": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vg_async.status().as_u16(), 202);
+    let vg_body: Value = vg_async.json().await.unwrap();
+    assert_eq!(vg_body["object"], "video.job");
+    assert!(vg_body["task_id"].as_str().is_some());
+
+    // List endpoint returns created tasks
+    let list_body: Value = http
+        .get(format!("{base}/v1/oasp/tasks?modality=video"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(list_body["data"].as_array().unwrap().len() >= 2);
+
+    srv.abort();
+    worker.abort();
+}

@@ -49,9 +49,30 @@ pub async fn oasp_ws(
         .await
 }
 
+/// Server-side WebSocket Ping keepalive interval (`OMINIX_OASP_WS_PING_SECS`, default `25s`, `0` disables).
+/// Prevents Tailscale/NAT/proxy idle disconnects during long silent video/LLM tasks (e.g. native 720p MAGI-2)
+/// even when the client negotiates `engine_state_interval_ms: 0`.
+fn ws_ping_interval_secs() -> u64 {
+    std::env::var("OMINIX_OASP_WS_PING_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(25)
+}
+
 async fn handle_oasp_websocket(mut ws: WebSocket, state: AppState, principal: PrincipalContext) {
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
     let mut state_push_task: Option<tokio::task::JoinHandle<()>> = None;
+
+    let ping_secs = ws_ping_interval_secs();
+    let mut ping_interval = (ping_secs > 0).then(|| {
+        let mut iv = tokio::time::interval(Duration::from_secs(ping_secs));
+        iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        iv
+    });
+    if let Some(iv) = ping_interval.as_mut() {
+        // Consume immediate first tick so the first Ping fires after `ping_secs`.
+        iv.tick().await;
+    }
 
     loop {
         let msg = tokio::select! {
@@ -60,6 +81,19 @@ async fn handle_oasp_websocket(mut ws: WebSocket, state: AppState, principal: Pr
                     if ws.send(WsMessage::text(text)).await.is_err() {
                         break;
                     }
+                }
+                continue;
+            }
+            _ = async {
+                match ping_interval.as_mut() {
+                    Some(iv) => {
+                        iv.tick().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if ws.send(WsMessage::ping(Vec::new())).await.is_err() {
+                    break;
                 }
                 continue;
             }
@@ -72,6 +106,9 @@ async fn handle_oasp_websocket(mut ws: WebSocket, state: AppState, principal: Pr
         };
         if msg.is_close() {
             break;
+        }
+        if msg.is_ping() || msg.is_pong() {
+            continue;
         }
         let Ok(text) = msg.as_str() else {
             continue;

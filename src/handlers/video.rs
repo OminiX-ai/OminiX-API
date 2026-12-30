@@ -26,11 +26,21 @@ fn h3_client() -> &'static reqwest::Client {
     })
 }
 
+/// Configurable timeout for `magi2-daemon` `/generate` HTTP calls (`MAGI2_GENERATE_TIMEOUT_SECS`,
+/// default `2400s` = 40 minutes so native `720p 10s–15s` clips never hit an internal gateway timeout).
+pub fn magi2_generate_timeout_secs() -> u64 {
+    std::env::var("MAGI2_GENERATE_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|s| s.max(60))
+        .unwrap_or(2400)
+}
+
 fn magi2_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .timeout(Duration::from_secs(1200))
+            .timeout(Duration::from_secs(magi2_generate_timeout_secs()))
             .build()
             .expect("failed to build reqwest client for MAGI-2 upstream")
     })
@@ -365,15 +375,14 @@ async fn run_phase1_qwen_prompt_encode(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let stdout = String::from_utf8_lossy(&out.stdout);
-        return Err((
-            502,
-            format!(
-                "MAGI-2 prompt encoder failed ({}): {} {}",
-                out.status,
-                stdout.trim(),
-                stderr.trim()
-            ),
-        ));
+        let msg = format!(
+            "MAGI-2 prompt encoder failed ({}): {} {}",
+            out.status,
+            stdout.trim(),
+            stderr.trim()
+        );
+        tracing::error!("{}", msg);
+        return Err((502, msg));
     }
     Ok(t0.elapsed().as_millis() as u64)
 }
@@ -877,10 +886,16 @@ pub async fn videos_generations(
             tracing::error!("Failed reading video generation request body: {}", e);
             StatusError::bad_request()
         })?;
-    let payload: Value = serde_json::from_slice(raw).map_err(|e| {
+    let mut payload: Value = serde_json::from_slice(raw).map_err(|e| {
         tracing::error!("Failed parsing video generation request JSON: {}", e);
         StatusError::bad_request()
     })?;
+    if payload.get("async").and_then(Value::as_bool) == Some(true) {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.remove("async");
+        }
+        return crate::handlers::oasp::submit_video_job_http(req, depot, res, payload).await;
+    }
     let sched = resolve_http_schedule(req, Some(&payload), "video");
     match call_video_generate_scheduled(cluster.as_ref(), &payload, &sched, None).await {
         Ok((val, queue_wait_ms, contention_deferred_ms)) => {
@@ -888,6 +903,7 @@ pub async fn videos_generations(
             res.render(Json(val));
         }
         Err((code, msg)) => {
+            tracing::error!("POST /v1/videos/generations failed (status={}): {}", code, msg);
             apply_schedule_headers(res, &sched, 0, Some(0));
             let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_GATEWAY);
             render_error(res, status, &msg, "video_generation_error");

@@ -232,8 +232,35 @@ pub fn build_router(state: AppState) -> Router {
                 .push(Router::with_path("images/generations").post(handlers::image::images_generations))
                 .push(
                     Router::with_path("videos")
+                        .push(Router::new().post(handlers::oasp::videos_create_async))
                         .push(Router::with_path("generations").post(handlers::video::videos_generations))
-                        .push(Router::with_path("files/{**path}").get(handlers::video::videos_file_content)),
+                        .push(Router::with_path("files/{**path}").get(handlers::video::videos_file_content))
+                        .push(
+                            Router::with_path("{id}")
+                                .get(handlers::oasp::videos_get_job)
+                                .delete(handlers::oasp::videos_cancel_job)
+                                .push(
+                                    Router::with_path("cancel")
+                                        .post(handlers::oasp::videos_cancel_job),
+                                ),
+                        ),
+                )
+                .push(
+                    Router::with_path("oasp/tasks")
+                        .push(
+                            Router::new()
+                                .post(handlers::oasp::oasp_tasks_create)
+                                .get(handlers::oasp::oasp_tasks_list),
+                        )
+                        .push(
+                            Router::with_path("{id}")
+                                .get(handlers::oasp::oasp_task_get)
+                                .delete(handlers::oasp::oasp_task_cancel)
+                                .push(
+                                    Router::with_path("cancel")
+                                        .post(handlers::oasp::oasp_task_cancel),
+                                ),
+                        ),
                 )
                 .push(
                     Router::with_path("search")
@@ -342,6 +369,23 @@ pub fn build_router(state: AppState) -> Router {
                 )
                 .push(Router::with_path("oasp/ws").get(handlers::oasp::oasp_ws))
                 .push(Router::with_path("oasp/state").get(handlers::health::oasp_state))
+                .push(
+                    Router::with_path("oasp/tasks")
+                        .push(
+                            Router::new()
+                                .post(handlers::oasp::oasp_tasks_create)
+                                .get(handlers::oasp::oasp_tasks_list),
+                        )
+                        .push(
+                            Router::with_path("{id}")
+                                .get(handlers::oasp::oasp_task_get)
+                                .delete(handlers::oasp::oasp_task_cancel)
+                                .push(
+                                    Router::with_path("cancel")
+                                        .post(handlers::oasp::oasp_task_cancel),
+                                ),
+                        ),
+                )
                 .push(Router::with_path("oasp/anchors").get(handlers::oasp::oasp_anchors_http))
                 .push(
                     Router::with_path("oasp/anchor/prefetch")
@@ -458,11 +502,21 @@ pub fn build_router(state: AppState) -> Router {
                 )
                 // Images
                 .push(Router::with_path("images/generations").post(handlers::image::images_generations))
-                // Video (MiniMax-H3)
+                // Video (MiniMax-H3 & MAGI-2: sync /generations + shared-task_id async /videos & /{id})
                 .push(
                     Router::with_path("videos")
+                        .push(Router::new().post(handlers::oasp::videos_create_async))
                         .push(Router::with_path("generations").post(handlers::video::videos_generations))
-                        .push(Router::with_path("files/{**path}").get(handlers::video::videos_file_content)),
+                        .push(Router::with_path("files/{**path}").get(handlers::video::videos_file_content))
+                        .push(
+                            Router::with_path("{id}")
+                                .get(handlers::oasp::videos_get_job)
+                                .delete(handlers::oasp::videos_cancel_job)
+                                .push(
+                                    Router::with_path("cancel")
+                                        .post(handlers::oasp::videos_cancel_job),
+                                ),
+                        ),
                 )
                 // Search (SearXNG) & Agent Search (Agent-Reach)
                 .push(
