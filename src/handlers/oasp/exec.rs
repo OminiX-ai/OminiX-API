@@ -1042,26 +1042,48 @@ pub(super) async fn run_oasp_video_task(
             let st = st_cb.clone();
             let tid = tid_cb.clone();
             tokio::spawn(async move {
-                if let crate::cluster::AdmissionStatus::ContentionDeferred {
-                    model_id,
-                    node_id,
-                    primary_active_slots,
-                    defer_ms,
-                } = ev
-                {
-                    st.oasp_runtime
-                        .emit_task_event(
-                            &tid,
-                            json!({
-                                "type": "task.admission",
-                                "state": "contention_deferred",
-                                "model": model_id,
-                                "node_id": node_id,
-                                "primary_active_slots": primary_active_slots,
-                                "defer_ms": defer_ms,
-                            }),
-                        )
-                        .await;
+                match ev {
+                    crate::cluster::AdmissionStatus::ContentionDeferred {
+                        model_id,
+                        node_id,
+                        primary_active_slots,
+                        defer_ms,
+                    } => {
+                        st.oasp_runtime
+                            .emit_task_event(
+                                &tid,
+                                json!({
+                                    "type": "task.admission",
+                                    "state": "contention_deferred",
+                                    "model": model_id,
+                                    "node_id": node_id,
+                                    "primary_active_slots": primary_active_slots,
+                                    "defer_ms": defer_ms,
+                                }),
+                            )
+                            .await;
+                    }
+                    crate::cluster::AdmissionStatus::ReplicaSelected {
+                        model_id,
+                        replica_id,
+                        node_id,
+                        base_url,
+                        ..
+                    } => {
+                        st.oasp_runtime
+                            .emit_task_event(
+                                &tid,
+                                json!({
+                                    "type": "task.started",
+                                    "model": model_id,
+                                    "replica_id": replica_id,
+                                    "node_id": node_id,
+                                    "upstream": base_url,
+                                }),
+                            )
+                            .await;
+                    }
+                    _ => {}
                 }
             });
         });

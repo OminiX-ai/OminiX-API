@@ -1669,7 +1669,11 @@ impl ClusterScheduler {
                 if resp.status().is_success() {
                     if let Ok(val) = resp.json::<Value>().await {
                         if let Some(active) = val.get("active_slots").and_then(Value::as_u64) {
-                            primary_slots.push((rid, active as usize));
+                            let waiting = val
+                                .get("waiting_count")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            primary_slots.push((rid, (active + waiting) as usize));
                         }
                     }
                 }
@@ -1915,6 +1919,111 @@ impl ClusterScheduler {
         }
     }
 
+    /// Return `"host:port"` of the primary distributed LLM's OASP state endpoint (e.g. `"127.0.0.1:8013"`),
+    /// used to configure cooperative step-level GPU yield in on-demand video engines (`magi2-daemon`).
+    pub async fn primary_llm_state_addr(&self) -> Option<String> {
+        let st = self.inner.read().await;
+        st.replicas
+            .values()
+            .find(|r| {
+                r.is_static
+                    && st
+                        .config
+                        .find_model_policy(&r.model_id)
+                        .is_some_and(ModelPolicy::is_primary_llm)
+            })
+            .and_then(|r| {
+                let trimmed = r
+                    .base_url
+                    .trim()
+                    .trim_start_matches("http://")
+                    .trim_start_matches("https://");
+                let host_port = trimmed.split('/').next().unwrap_or("").trim();
+                if host_port.is_empty() {
+                    None
+                } else {
+                    Some(host_port.to_string())
+                }
+            })
+    }
+
+    /// Real-time active + queued slot count on the primary distributed LLM (`dsv41-serve`),
+    /// probing `/v1/oasp/state` directly when no test override is set so heavy video jobs never
+    /// race stale 2-second heartbeat telemetry.
+    async fn live_primary_distributed_active_slots(&self) -> usize {
+        let (override_val, cached_local, targets) = {
+            let st = self.inner.read().await;
+            if let Some(ov) = st.primary_active_override {
+                return ov;
+            }
+            let mut local_total = 0usize;
+            let mut primaries: Vec<(String, String, Option<String>)> = Vec::new();
+            for r in st.replicas.values() {
+                if r.state != ReplicaState::Ready {
+                    continue;
+                }
+                let is_primary = st
+                    .config
+                    .find_model_policy(&r.model_id)
+                    .is_some_and(ModelPolicy::is_primary_llm);
+                if !is_primary {
+                    continue;
+                }
+                local_total = local_total.saturating_add(r.active_slots.load(Ordering::Acquire));
+                if r.is_static {
+                    primaries.push((r.replica_id.clone(), r.base_url.clone(), r.token.clone()));
+                }
+            }
+            (None::<usize>, local_total, primaries)
+        };
+        if let Some(ov) = override_val {
+            return ov;
+        }
+        if targets.is_empty() {
+            return self.inner.read().await.primary_distributed_active_slots();
+        }
+        let mut live_remote_total = 0usize;
+        let mut updates: Vec<(String, usize)> = Vec::new();
+        let mut any_ok = false;
+        for (rid, base_url, token) in targets {
+            let url = format!("{}/v1/oasp/state", base_url.trim_end_matches('/'));
+            let mut req = self
+                .upstream_client
+                .get(&url)
+                .timeout(Duration::from_millis(500));
+            if let Some(tok) = token {
+                req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            if let Ok(resp) = req.send().await {
+                if resp.status().is_success() {
+                    if let Ok(val) = resp.json::<Value>().await {
+                        if let Some(active) = val.get("active_slots").and_then(Value::as_u64) {
+                            let waiting = val
+                                .get("waiting_count")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let busy = (active + waiting) as usize;
+                            live_remote_total = live_remote_total.saturating_add(busy);
+                            updates.push((rid, busy));
+                            any_ok = true;
+                        }
+                    }
+                }
+            }
+        }
+        if any_ok {
+            let mut st = self.inner.write().await;
+            for (rid, busy) in updates {
+                if let Some(rep) = st.replicas.get_mut(&rid) {
+                    rep.remote_active_slots = busy;
+                }
+            }
+            cached_local.max(live_remote_total)
+        } else {
+            self.inner.read().await.primary_distributed_active_slots()
+        }
+    }
+
     /// Mode A contention-aware deferral for `batch`/`background` OASP tasks targeting
     /// co-resident single-Mac models (or local in-process audio on `ms001`) when a primary
     /// distributed LLM (`dsv41-serve`) reports `active_slots > 0`.
@@ -1924,6 +2033,67 @@ impl ClusterScheduler {
         node_id: &str,
         schedule_class: &str,
         priority: u8,
+        on_event: Option<&AdmissionEventCallback>,
+    ) -> u64 {
+        self.maybe_defer_for_contention_inner(
+            model_id,
+            node_id,
+            schedule_class,
+            priority,
+            None,
+            None,
+            false,
+            on_event,
+        )
+        .await
+    }
+
+    /// Mode A contention-aware deferral tailored for heavy 4-Mac GPU video pipelines (`magi-2`,
+    /// `minimax-h3`): probes live `dsv41-serve` `/v1/oasp/state` and waits up to
+    /// `video_contention_max_defer_ms` (default 10 min, overridable via
+    /// `OMINIX_VIDEO_CONTENTION_MAX_DEFER_MS`) while `primary_active_slots + waiting_count > 0`.
+    pub async fn maybe_defer_video_for_contention(
+        &self,
+        model_id: &str,
+        node_id: &str,
+        schedule_class: &str,
+        priority: u8,
+        on_event: Option<&AdmissionEventCallback>,
+    ) -> u64 {
+        let (step_ms, cfg_max_ms) = {
+            let st = self.inner.read().await;
+            (
+                st.config.video_contention_defer_ms.max(10),
+                st.config.video_contention_max_defer_ms,
+            )
+        };
+        let max_ms = std::env::var("OMINIX_VIDEO_CONTENTION_MAX_DEFER_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(cfg_max_ms);
+        self.maybe_defer_for_contention_inner(
+            model_id,
+            node_id,
+            schedule_class,
+            priority,
+            Some(step_ms),
+            Some(max_ms),
+            true,
+            on_event,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn maybe_defer_for_contention_inner(
+        &self,
+        model_id: &str,
+        node_id: &str,
+        schedule_class: &str,
+        priority: u8,
+        step_override_ms: Option<u64>,
+        max_override_ms: Option<u64>,
+        live_probe: bool,
         on_event: Option<&AdmissionEventCallback>,
     ) -> u64 {
         let is_deferrable = priority < DEFERRABLE_PRIORITY_THRESHOLD
@@ -1952,8 +2122,8 @@ impl ClusterScheduler {
                 return 0;
             }
             (
-                st.config.contention_defer_ms.max(10),
-                st.config.contention_max_defer_ms,
+                step_override_ms.unwrap_or(st.config.contention_defer_ms).max(10),
+                max_override_ms.unwrap_or(st.config.contention_max_defer_ms),
             )
         };
         if max_ms == 0 {
@@ -1963,13 +2133,27 @@ impl ClusterScheduler {
         let mut total_deferred_ms = 0u64;
         let mut counted = false;
         while total_deferred_ms < max_ms {
-            let primary_active = self.inner.read().await.primary_distributed_active_slots();
+            let primary_active = if live_probe {
+                self.live_primary_distributed_active_slots().await
+            } else {
+                self.inner.read().await.primary_distributed_active_slots()
+            };
             if primary_active == 0 {
                 break;
             }
             if !counted {
                 counted = true;
                 self.inner.write().await.metrics.total_contention_deferrals += 1;
+                if live_probe {
+                    tracing::info!(
+                        "OASP video contention deferral: holding '{}' (class={}, priority={}) while primary LLM has {} active/queued slot(s) (max_defer_ms={})",
+                        model_id,
+                        schedule_class,
+                        priority,
+                        primary_active,
+                        max_ms
+                    );
+                }
                 if let Some(cb) = on_event {
                     cb(AdmissionStatus::ContentionDeferred {
                         model_id: model_id.to_string(),
@@ -1982,6 +2166,13 @@ impl ClusterScheduler {
             let sleep_for = step_ms.min(max_ms - total_deferred_ms);
             tokio::time::sleep(Duration::from_millis(sleep_for)).await;
             total_deferred_ms += sleep_for;
+        }
+        if counted && live_probe {
+            tracing::info!(
+                "OASP video contention deferral finished for '{}' after {} ms",
+                model_id,
+                total_deferred_ms
+            );
         }
         total_deferred_ms
     }
@@ -4445,5 +4636,52 @@ mod tests {
 
         h_a.abort();
         h_b.abort();
+    }
+
+    #[tokio::test]
+    async fn video_contention_deferral_waits_for_primary_llm_drain_and_respects_priority() {
+        let cfg = ClusterConfig {
+            mode: ClusterMode::ModeA,
+            contention_defer_ms: 10,
+            contention_max_defer_ms: 20, // tiny regular cap (old 2s analog)
+            video_contention_defer_ms: 20,
+            video_contention_max_defer_ms: 400, // much larger video cap
+            ..ClusterConfig::default()
+        };
+        let sched = ClusterScheduler::new(cfg);
+        sched.set_primary_active_slots_hint(Some(3)).await;
+
+        // 1. Explicit interactive (priority=220) video bypasses deferral immediately.
+        let bypass_ms = sched
+            .maybe_defer_video_for_contention("magi-2", "ms001", "interactive", 220, None)
+            .await;
+        assert_eq!(bypass_ms, 0);
+
+        // 2. Default batch (priority=80) video waits past the regular 20ms cap until LLM drains (~80ms).
+        let sched_bg = Arc::clone(&sched);
+        let drain_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            sched_bg.set_primary_active_slots_hint(Some(0)).await;
+        });
+        let events = Arc::new(std::sync::Mutex::new(Vec::<AdmissionStatus>::new()));
+        let ev_clone = Arc::clone(&events);
+        let cb: AdmissionEventCallback = Arc::new(move |ev| {
+            ev_clone.lock().unwrap().push(ev);
+        });
+        let deferred_ms = sched
+            .maybe_defer_video_for_contention("magi-2", "ms001", "batch", 80, Some(&cb))
+            .await;
+        let _ = drain_task.await;
+        assert!(
+            deferred_ms >= 60 && deferred_ms < 350,
+            "expected video deferral to wait ~80ms until primary LLM drained, got {deferred_ms}ms"
+        );
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            AdmissionStatus::ContentionDeferred {
+                primary_active_slots: 3,
+                ..
+            }
+        )));
     }
 }

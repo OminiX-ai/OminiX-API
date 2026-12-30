@@ -303,6 +303,7 @@ impl OaspRuntime {
                 "task.queued" => "queued",
                 "task.kv_restoring" => "kv_restoring",
                 "task.prefilling" => "prefilling",
+                "task.started" => "generating",
                 "task.delta" => "generating",
                 "task.preempted" => "preempted",
                 "task.resumed" => "generating",
