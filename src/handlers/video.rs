@@ -664,6 +664,28 @@ pub async fn call_video_generate_scheduled(
     }
 }
 
+/// Guard against legacy clients (e.g. from the old 12.5fps era) that omit `fps` while explicitly
+/// sending `interp_fps: 2`: when native `fps >= 24.0`, clamp `interp_fps` back to `1` unless the
+/// caller explicitly sets `force_interp: true` (avoiding unintended `25 -> 50fps` `VTFrameProcessor`
+/// optical-flow jitter and 2x post-processing overhead).
+fn normalize_magi2_interp_fps(obj: &mut serde_json::Map<String, Value>) {
+    let force_interp = obj
+        .remove("force_interp")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let fps = obj.get("fps").and_then(Value::as_f64).unwrap_or(25.0);
+    let interp = obj.get("interp_fps").and_then(Value::as_u64).unwrap_or(1);
+    if fps >= 24.0 && interp > 1 && !force_interp {
+        tracing::info!(
+            "MAGI-2: clamping legacy interp_fps={} -> 1 for native {}fps (pass force_interp=true to allow {}fps optical-flow interpolation)",
+            interp,
+            fps,
+            fps * (interp as f64)
+        );
+        obj.insert("interp_fps".to_string(), json!(1));
+    }
+}
+
 /// Zero-overlap on-demand 4-Mac MAGI-2 NVFP4 generation pipeline (Plan B):
 /// 1. Acquires shared video OASP priority gate + defers behind active DS4F LLM slots.
 /// 2. Phase 1: If `prompt` needs encoding (no `cond_path`), ensures `magi2-daemon` is unloaded so
@@ -736,6 +758,7 @@ pub async fn call_magi2_generate_scheduled(
     obj.entry("sol_keep".to_string()).or_insert_with(|| json!("auto"));
     obj.entry("upscale_ane".to_string()).or_insert_with(|| json!(true));
     obj.entry("interp_fps".to_string()).or_insert_with(|| json!(1));
+    normalize_magi2_interp_fps(&mut obj);
     // Default batch/background video jobs cooperatively yield between DiT steps when primary LLM is busy;
     // explicit interactive/agent priority callers bypass step-level yield unless they opt in.
     let default_yield_on_llm = sched.preemptible || sched.priority < 110;
@@ -1052,5 +1075,31 @@ mod tests {
             extract_host_port_from_url("http://127.0.0.1:8013/v1"),
             Some("127.0.0.1:8013".to_string())
         );
+    }
+
+    #[test]
+    fn normalize_magi2_interp_fps_clamps_legacy_2x_on_native_25fps() {
+        // 1. Legacy client sends interp_fps=2 with default native fps=25.0 -> clamped to 1
+        let mut legacy = serde_json::Map::new();
+        legacy.insert("fps".into(), json!(25.0));
+        legacy.insert("interp_fps".into(), json!(2));
+        normalize_magi2_interp_fps(&mut legacy);
+        assert_eq!(legacy["interp_fps"], json!(1));
+
+        // 2. Explicit 12.5fps + interp_fps=2 -> preserved (12.5 -> 25fps)
+        let mut half_rate = serde_json::Map::new();
+        half_rate.insert("fps".into(), json!(12.5));
+        half_rate.insert("interp_fps".into(), json!(2));
+        normalize_magi2_interp_fps(&mut half_rate);
+        assert_eq!(half_rate["interp_fps"], json!(2));
+
+        // 3. Explicit force_interp=true on 25fps -> preserved as 2 and force_interp stripped
+        let mut forced = serde_json::Map::new();
+        forced.insert("fps".into(), json!(25.0));
+        forced.insert("interp_fps".into(), json!(2));
+        forced.insert("force_interp".into(), json!(true));
+        normalize_magi2_interp_fps(&mut forced);
+        assert_eq!(forced["interp_fps"], json!(2));
+        assert!(!forced.contains_key("force_interp"));
     }
 }

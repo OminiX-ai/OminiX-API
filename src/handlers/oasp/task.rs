@@ -460,6 +460,7 @@ pub(super) async fn handle_task_submit(
             "sol_keep",
             "upscale_ane",
             "interp_fps",
+            "force_interp",
             "out_width",
             "out_height",
             "out_mp4",
