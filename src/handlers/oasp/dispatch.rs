@@ -356,12 +356,13 @@ async fn handle_hello(
     }
 
     if let Some(base_url) = crate::handlers::video::h3_upstream_url() {
-        if crate::handlers::video::probe_h3_health(&base_url).await {
+        let loaded = crate::handlers::video::probe_h3_health(&base_url).await;
+        if loaded || crate::handlers::video::h3_configured() {
             if seen_models.insert("minimax-h3".to_string()) {
                 models.push(json!({
                     "id": "minimax-h3",
                     "modality": "video",
-                    "state": "loaded",
+                    "state": if loaded { "loaded" } else { "on_demand" },
                     "backend": "minimax-h3-mlx",
                     "tp_size": 4,
                     "default_class": "batch",

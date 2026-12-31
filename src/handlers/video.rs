@@ -64,6 +64,7 @@ fn h3_priority_gate() -> &'static Arc<PriorityGate> {
 }
 
 static MAGI2_IDLE_GEN: AtomicU64 = AtomicU64::new(0);
+static H3_IDLE_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Return configured `H3_UPSTREAM_URL` (trimmed, no trailing slash), if set.
 pub fn h3_upstream_url() -> Option<String> {
@@ -71,6 +72,47 @@ pub fn h3_upstream_url() -> Option<String> {
         .ok()
         .map(|s| s.trim().trim_end_matches('/').to_string())
         .filter(|s| !s.is_empty())
+}
+
+pub fn h3_launch_script() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("H3_LAUNCH_SCRIPT") {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("none") || trimmed == "0" {
+            return None;
+        }
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return p.is_file().then_some(p);
+        }
+    }
+    let default_p = PathBuf::from("/Users/Shared/h3-agy/launch4.sh");
+    default_p.is_file().then_some(default_p)
+}
+
+/// Whether `h3-daemon` is managed on-demand (default `true` when `h3_launch_script()` exists,
+/// freeing ~27 GB/Mac across `ms001..ms004` when idle so MAGI-2 and DS4F never OOM).
+pub fn h3_on_demand_enabled() -> bool {
+    let env_on = std::env::var("H3_ON_DEMAND")
+        .ok()
+        .map(|s| {
+            let t = s.trim();
+            !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+        })
+        .unwrap_or(true);
+    env_on && h3_launch_script().is_some()
+}
+
+/// Idle unload delay in seconds after an on-demand H3 request completes (`0` = unload immediately).
+fn h3_idle_shutdown_secs() -> u64 {
+    std::env::var("H3_IDLE_SHUTDOWN_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// True when MiniMax-H3 on-demand serving is configured (`H3_UPSTREAM_URL` + launcher script).
+pub fn h3_configured() -> bool {
+    h3_upstream_url().is_some() && h3_on_demand_enabled()
 }
 
 /// Return configured `MAGI2_UPSTREAM_URL` (trimmed, no trailing slash), if set.
@@ -132,7 +174,25 @@ fn magi2_cache_gb() -> String {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "6".to_string())
+        .unwrap_or_else(|| "4".to_string())
+}
+
+/// Wired-RAM ceiling (GiB per Mac) above which on-demand MAGI-2 automatically switches to
+/// low-RAM `MAGI2_STREAM_MOE=1` (`~20 GB/Mac` instead of `~85 GB/Mac`) to guarantee zero OOM.
+fn magi2_max_preboot_wired_gb() -> f64 {
+    std::env::var("MAGI2_MAX_PREBOOT_WIRED_GB")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(145.0)
+}
+
+/// Hard wired-RAM abort ceiling (GiB per Mac) above which MAGI-2 refuses to boot (`503`) rather
+/// than risking macOS Jetsam / watchdog panic.
+fn magi2_hard_abort_wired_gb() -> f64 {
+    std::env::var("MAGI2_HARD_ABORT_WIRED_GB")
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(200.0)
 }
 
 /// Transport for 4-Mac `magi2-daemon` (`"tcp"` default to avoid macOS TB5 RDMA QP exhaustion when
@@ -289,10 +349,179 @@ async fn resolve_magi2_yield_state_addr(cluster: Option<&Arc<ClusterScheduler>>)
         .and_then(|u| extract_host_port_from_url(&u))
 }
 
+/// Force-kill any orphaned `h3-daemon` / `h3-agy/launch4.sh` across all 4 Macs.
+async fn force_reap_h3_cluster() {
+    let script = r#"
+pkill -9 -f "h3-agy/[l]aunch4.sh" 2>/dev/null || true
+pkill -9 -x h3-daemon 2>/dev/null || true
+for h in ms002 ms003 ms004; do
+  ssh -o BatchMode=yes -o ConnectTimeout=4 "$h" "pkill -9 -x h3-daemon 2>/dev/null || true" >/dev/null 2>&1 &
+done
+wait 2>/dev/null || true
+"#;
+    let _ = tokio::process::Command::new("/bin/bash")
+        .arg("-c")
+        .arg(script)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+}
+
+/// Gracefully shut down 4-Mac `h3-daemon` (via `POST /generate` `{"prompt":"","shutdown":true}`)
+/// and confirm all 4 ranks exit cleanly, falling back to force-reap if needed.
+async fn shutdown_h3_and_wait(base_url: &str) -> bool {
+    let url = format!("{base_url}/generate");
+    let _ = h3_health_client()
+        .post(&url)
+        .json(&json!({"prompt": "", "shutdown": true}))
+        .send()
+        .await;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        if !probe_h3_health(base_url).await {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            force_reap_h3_cluster().await;
+            return true;
+        }
+    }
+    tracing::warn!("H3 graceful shutdown timed out -> force-reaping across ms001..ms004");
+    force_reap_h3_cluster().await;
+    !probe_h3_health(base_url).await
+}
+
+struct H3LifecycleGuard {
+    base_url: String,
+    armed: bool,
+}
+
+impl Drop for H3LifecycleGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let base = self.base_url.clone();
+            tracing::warn!("H3 on-demand request dropped/cancelled mid-flight -> spawning detached 4-Mac reap");
+            tokio::spawn(async move {
+                let _ = shutdown_h3_and_wait(&base).await;
+            });
+        }
+    }
+}
+
+async fn boot_h3_daemon(
+    base_url: &str,
+    launch_script: &Path,
+    yield_state_addr: Option<&str>,
+) -> Result<u64, (u16, String)> {
+    let t0 = Instant::now();
+    let http_port = extract_port_from_url(base_url);
+    let log_dir = PathBuf::from("/Users/Shared/h3-agy/logs");
+    let _ = std::fs::create_dir_all(&log_dir);
+    let log_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join("api_ondemand.log"))
+        .map_err(|e| (500, format!("failed opening H3 launcher log: {e}")))?;
+    let log_err = log_file
+        .try_clone()
+        .map_err(|e| (500, format!("failed cloning H3 launcher log handle: {e}")))?;
+
+    tracing::info!(
+        "Booting on-demand 4-Mac h3-daemon on :{} (yield_addr={:?})",
+        http_port,
+        yield_state_addr
+    );
+
+    let mut cmd = tokio::process::Command::new("/bin/bash");
+    if let Some(addr) = yield_state_addr {
+        cmd.env("H3_YIELD_STATE_ADDR", addr);
+    }
+    cmd.arg(launch_script)
+        .arg("h3-daemon")
+        .arg("--port")
+        .arg(http_port.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_err));
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| (500, format!("failed spawning H3 launcher: {e}")))?;
+
+    for _ in 0..240 {
+        if probe_h3_health(base_url).await {
+            let boot_ms = t0.elapsed().as_millis() as u64;
+            tracing::info!("On-demand h3-daemon READY in {} ms", boot_ms);
+            return Ok(boot_ms);
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err((
+                503,
+                format!(
+                    "H3 launcher exited prematurely ({status}); check /Users/Shared/h3-agy/logs/api_ondemand.log"
+                ),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    let _ = child.kill().await;
+    Err((504, "timed out waiting for on-demand h3-daemon /health".to_string()))
+}
+
+/// Probe current wired memory (GiB) across `ms001..ms004` via `vm_stat` so MAGI-2 never boots
+/// blindly into a macOS Jetsam / watchdog OOM condition.
+async fn probe_cluster_max_wired_gb() -> Option<(f64, String)> {
+    let script = r#"
+awk_prog='/Pages wired down:/ {gsub(/\./,"",$4); printf "%.1f\n", $4*16384/1073741824}'
+echo "ms001=$(vm_stat 2>/dev/null | awk "$awk_prog")" &
+for h in ms002 ms003 ms004; do
+  (
+    w=$(ssh -o BatchMode=yes -o ConnectTimeout=3 "$h" "vm_stat 2>/dev/null | awk '$awk_prog'" 2>/dev/null)
+    echo "$h=$w"
+  ) &
+done
+wait
+"#;
+    let out = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio::process::Command::new("/bin/bash")
+            .arg("-c")
+            .arg(script)
+            .stdin(Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut max_w = 0.0f64;
+    let mut parts = Vec::new();
+    for line in text.lines() {
+        if let Some((host, val)) = line.split_once('=') {
+            if let Ok(w) = val.trim().parse::<f64>() {
+                if w > max_w {
+                    max_w = w;
+                }
+                parts.push(format!("{host}={w:.1}G"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some((max_w, parts.join(", ")))
+    }
+}
+
 async fn boot_magi2_daemon(
     base_url: &str,
     launch_script: &Path,
     yield_state_addr: Option<&str>,
+    stream_moe: bool,
 ) -> Result<u64, (u16, String)> {
     let t0 = Instant::now();
     let http_port = extract_port_from_url(base_url);
@@ -313,17 +542,22 @@ async fn boot_magi2_daemon(
         .map_err(|e| (500, format!("failed cloning MAGI-2 launcher log handle: {e}")))?;
 
     let dense_bits = magi2_dense_bits();
-    let cache_gb = magi2_cache_gb();
+    let cache_gb = if stream_moe {
+        "2".to_string()
+    } else {
+        magi2_cache_gb()
+    };
     let transport = magi2_transport();
     let transport_flag = if transport == "jaccl" { "--jaccl" } else { "--tcp" };
 
     tracing::info!(
-        "Booting on-demand 4-Mac magi2-daemon on :{} (transport={}, coord={}, dense_bits={}, cache_gb={}, yield_addr={:?})",
+        "Booting on-demand 4-Mac magi2-daemon on :{} (transport={}, coord={}, dense_bits={}, cache_gb={}, stream_moe={}, yield_addr={:?})",
         http_port,
         transport,
         coord_port,
         dense_bits,
         cache_gb,
+        stream_moe,
         yield_state_addr
     );
 
@@ -339,6 +573,8 @@ async fn boot_magi2_daemon(
         .arg(coord_port.to_string())
         .arg("--dense-bits")
         .arg(&dense_bits)
+        .arg("--stream-moe")
+        .arg(if stream_moe { "1" } else { "0" })
         .arg("--cache-gb")
         .arg(&cache_gb)
         .arg("--sage-attn")
@@ -540,6 +776,7 @@ pub async fn call_h3_generate_scheduled(
 
     // 1. Acquire single-GPU H3 slot in strict OASP priority order
     let (_permit, queue_wait_ms) = h3_priority_gate().acquire(sched.priority).await;
+    let my_gen = H3_IDLE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
     // 2. Yield to higher-priority active primary LLM (dsv41-serve) when batch/background/low-priority
     let contention_deferred_ms = if let Some(c) = cluster {
@@ -564,6 +801,46 @@ pub async fn call_h3_generate_scheduled(
         });
     }
 
+    // 2b. On-demand 4-Mac h3-daemon boot (frees ~27 GB/Mac when idle so MAGI-2 & DS4F never OOM!)
+    let on_demand = h3_on_demand_enabled();
+    let mut guard = H3LifecycleGuard {
+        base_url: base_url.clone(),
+        armed: false,
+    };
+    let mut boot_ms = 0u64;
+    if on_demand {
+        if let Some(m2_url) = magi2_upstream_url() {
+            if probe_magi2_health(&m2_url).await {
+                tracing::info!("Unloading idle magi2-daemon before booting on-demand h3-daemon");
+                let _ = shutdown_magi2_and_wait(&m2_url).await;
+            }
+        }
+        if !probe_h3_health(&base_url).await {
+            if let Some(c) = cluster {
+                let evicted = c.run_maintenance_sweep(true).await;
+                if !evicted.is_empty() {
+                    tracing::info!(?evicted, "Evicted idle elastic replicas before booting on-demand h3-daemon");
+                }
+            }
+            force_reap_h3_cluster().await;
+            let launch_script = h3_launch_script().ok_or_else(|| {
+                (503, "H3_LAUNCH_SCRIPT is not configured or missing".to_string())
+            })?;
+            let yield_state_addr = resolve_magi2_yield_state_addr(cluster).await;
+            guard.armed = true;
+            match boot_h3_daemon(&base_url, &launch_script, yield_state_addr.as_deref()).await {
+                Ok(ms) => boot_ms = ms,
+                Err(e) => {
+                    let _ = shutdown_h3_and_wait(&base_url).await;
+                    guard.armed = false;
+                    return Err(e);
+                }
+            }
+        } else {
+            guard.armed = true;
+        }
+    }
+
     let out_root = h3_output_root();
     let has_out_dir = obj
         .get("out_dir")
@@ -572,47 +849,88 @@ pub async fn call_h3_generate_scheduled(
     if !has_out_dir {
         let run_dir = out_root.join(format!("api_{}", uuid::Uuid::new_v4().simple()));
         if let Err(e) = std::fs::create_dir_all(&run_dir) {
+            if on_demand && h3_idle_shutdown_secs() == 0 {
+                let _ = shutdown_h3_and_wait(&base_url).await;
+                guard.armed = false;
+            }
             return Err((500, format!("failed creating H3 output directory: {e}")));
         }
         obj.insert("out_dir".to_string(), json!(run_dir.to_string_lossy()));
     }
 
     let url = format!("{base_url}/generate");
-    let up_resp = h3_client()
-        .post(&url)
-        .json(&Value::Object(obj))
-        .send()
-        .await
-        .map_err(|e| (503, format!("H3 upstream unavailable: {e}")))?;
+    let gen_res: Result<Value, (u16, String)> = async {
+        let up_resp = h3_client()
+            .post(&url)
+            .json(&Value::Object(obj))
+            .send()
+            .await
+            .map_err(|e| (503, format!("H3 upstream unavailable: {e}")))?;
 
-    let code = up_resp.status().as_u16();
-    let text = up_resp
-        .text()
-        .await
-        .map_err(|e| (502, format!("failed reading H3 upstream response: {e}")))?;
-    let mut val: Value =
-        serde_json::from_str(&text).unwrap_or_else(|_| json!({ "ok": false, "error": text }));
+        let code = up_resp.status().as_u16();
+        let text = up_resp
+            .text()
+            .await
+            .map_err(|e| (502, format!("failed reading H3 upstream response: {e}")))?;
+        let val: Value =
+            serde_json::from_str(&text).unwrap_or_else(|_| json!({ "ok": false, "error": text }));
 
-    if !(200..300).contains(&code) {
-        let msg = val
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or(&text)
-            .to_string();
-        return Err((code, msg));
+        if !(200..300).contains(&code) {
+            let msg = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or(&text)
+                .to_string();
+            return Err((code, msg));
+        }
+        if val.get("ok").and_then(Value::as_bool) == Some(false) {
+            let msg = val
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("H3 generation failed")
+                .to_string();
+            return Err((502, msg));
+        }
+        Ok(val)
     }
-    if val.get("ok").and_then(Value::as_bool) == Some(false) {
-        let msg = val
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("H3 generation failed")
-            .to_string();
-        return Err((502, msg));
-    }
+    .await;
+
+    let idle_secs = h3_idle_shutdown_secs();
+    let unloaded = if on_demand {
+        if idle_secs == 0 || gen_res.is_err() {
+            let ok = shutdown_h3_and_wait(&base_url).await;
+            guard.armed = false;
+            ok
+        } else {
+            guard.armed = false;
+            let base_bg = base_url.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(idle_secs)).await;
+                if H3_IDLE_GEN.load(Ordering::SeqCst) == my_gen {
+                    tracing::info!("H3 idle for {}s -> unloading h3-daemon", idle_secs);
+                    let _ = shutdown_h3_and_wait(&base_bg).await;
+                }
+            });
+            false
+        }
+    } else {
+        false
+    };
+
+    let mut val = gen_res?;
 
     if let Some(map) = val.as_object_mut() {
         map.entry("model".to_string())
             .or_insert_with(|| json!(requested_model));
+        map.insert(
+            "lifecycle".to_string(),
+            json!({
+                "mode": if on_demand { "on_demand" } else { "resident" },
+                "boot_ms": boot_ms,
+                "unloaded": unloaded,
+                "idle_shutdown_secs": idle_secs,
+            }),
+        );
         map.insert(
             "oasp_schedule".to_string(),
             json!({
@@ -824,6 +1142,15 @@ pub async fn call_magi2_generate_scheduled(
     // 4. Phase 2: Boot on-demand 4-Mac magi2-daemon if not already healthy
     let yield_state_addr = resolve_magi2_yield_state_addr(cluster).await;
     let boot_ms = if !probe_magi2_health(&base_url).await {
+        // Mutual exclusion: unload idle h3-daemon (~27 GB/Mac) before booting MAGI-2!
+        if h3_on_demand_enabled() {
+            if let Some(h3_url) = h3_upstream_url() {
+                if probe_h3_health(&h3_url).await {
+                    tracing::info!("Unloading idle h3-daemon (~27 GB/Mac) before booting 4-Mac magi2-daemon");
+                    let _ = shutdown_h3_and_wait(&h3_url).await;
+                }
+            }
+        }
         // Proactively evict idle unpinned elastic workers (e.g. idle Qwen4-35B holding ~34 GiB on ms004)
         // before loading ~74 GiB/Mac of MAGI-2 weights across ms001–ms004 so no node hits VM swap on Step 1.
         if let Some(c) = cluster {
@@ -835,8 +1162,48 @@ pub async fn call_magi2_generate_scheduled(
                 );
             }
         }
+        // Hard 4-Mac wired-RAM admission guardrail: prevent OOM / Jetsam / watchdog panic!
+        let mut use_stream_moe = std::env::var("MAGI2_STREAM_MOE")
+            .ok()
+            .map(|s| s.trim() == "1" || s.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        if let Some((max_wired_gb, summary)) = probe_cluster_max_wired_gb().await {
+            let hard_abort = magi2_hard_abort_wired_gb();
+            let max_resident = magi2_max_preboot_wired_gb();
+            tracing::info!(
+                "MAGI-2 pre-boot 4-Mac wired RAM check: max={:.1} GiB ({}) [resident_limit={:.1}G, abort={:.1}G]",
+                max_wired_gb,
+                summary,
+                max_resident,
+                hard_abort
+            );
+            if max_wired_gb > hard_abort {
+                return Err((
+                    503,
+                    format!(
+                        "Cluster memory guardrail refused MAGI-2 boot to prevent OOM (max wired {max_wired_gb:.1} GiB > {hard_abort:.1} GiB limit: {summary})"
+                    ),
+                ));
+            }
+            if !use_stream_moe && max_wired_gb > max_resident {
+                tracing::warn!(
+                    "Cluster max wired {:.1} GiB > {:.1} GiB resident threshold ({}) -> auto-enabling low-RAM MAGI2_STREAM_MOE=1 (~20 GB/Mac)",
+                    max_wired_gb,
+                    max_resident,
+                    summary
+                );
+                use_stream_moe = true;
+            }
+        }
         guard.armed = true;
-        match boot_magi2_daemon(&base_url, &launch_script, yield_state_addr.as_deref()).await {
+        match boot_magi2_daemon(
+            &base_url,
+            &launch_script,
+            yield_state_addr.as_deref(),
+            use_stream_moe,
+        )
+        .await
+        {
             Ok(ms) => ms,
             Err(e) => {
                 let _ = shutdown_magi2_and_wait(&base_url).await;
