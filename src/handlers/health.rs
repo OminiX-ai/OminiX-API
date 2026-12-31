@@ -444,7 +444,8 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
         }
     }
     if let Some(base_url) = crate::handlers::video::h3_upstream_url() {
-        if crate::handlers::video::probe_h3_health(&base_url).await {
+        let loaded = crate::handlers::video::probe_h3_health(&base_url).await;
+        if loaded || crate::handlers::video::h3_configured() {
             let id = "minimax-h3";
             if !seen_ids.contains_key(id) {
                 seen_ids.insert(id.to_string(), data.len());
@@ -455,7 +456,7 @@ pub async fn list_models(depot: &mut Depot, res: &mut Response) -> Result<(), St
                     "created": now,
                     "owned_by": "ominix-cluster",
                     "type": "video",
-                    "state": "loaded",
+                    "state": if loaded { "loaded" } else { "on_demand" },
                     "replicas": 1,
                     "tp_size": 4,
                     "aliases": ["h3", "MiniMax-H3", "pi-h3"],
