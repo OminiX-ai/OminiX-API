@@ -824,6 +824,17 @@ pub async fn call_magi2_generate_scheduled(
     // 4. Phase 2: Boot on-demand 4-Mac magi2-daemon if not already healthy
     let yield_state_addr = resolve_magi2_yield_state_addr(cluster).await;
     let boot_ms = if !probe_magi2_health(&base_url).await {
+        // Proactively evict idle unpinned elastic workers (e.g. idle Qwen4-35B holding ~34 GiB on ms004)
+        // before loading ~74 GiB/Mac of MAGI-2 weights across ms001–ms004 so no node hits VM swap on Step 1.
+        if let Some(c) = cluster {
+            let evicted = c.run_maintenance_sweep(true).await;
+            if !evicted.is_empty() {
+                tracing::info!(
+                    ?evicted,
+                    "Evicted idle elastic replicas before booting 4-Mac magi2-daemon"
+                );
+            }
+        }
         guard.armed = true;
         match boot_magi2_daemon(&base_url, &launch_script, yield_state_addr.as_deref()).await {
             Ok(ms) => ms,

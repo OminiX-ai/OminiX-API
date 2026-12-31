@@ -458,6 +458,7 @@ pub(super) async fn handle_task_submit(
             "teacache",
             "sage_attn",
             "sol_keep",
+            "solver",
             "upscale_ane",
             "interp_fps",
             "force_interp",
