@@ -172,18 +172,21 @@ fn magi2_dense_bits() -> String {
 fn magi2_cache_gb() -> String {
     std::env::var("MAGI2_CACHE_GB")
         .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "4".to_string())
+        .and_then(|s| {
+            let t = s.trim().to_string();
+            (!t.is_empty()).then_some(t)
+        })
+        .unwrap_or_else(|| "3".to_string())
 }
 
 /// Wired-RAM ceiling (GiB per Mac) above which on-demand MAGI-2 automatically switches to
-/// low-RAM `MAGI2_STREAM_MOE=1` (`~20 GB/Mac` instead of `~85 GB/Mac`) to guarantee zero OOM.
+/// low-RAM `MAGI2_STREAM_MOE=1` (`~20 GB/Mac` instead of `~88 GB/Mac`) to guarantee zero OOM.
+/// Calibrated so `125 GiB (DS4F full L1 KV) + 88 GiB (resident MAGI-2) = 213 GiB < 215 GiB`.
 fn magi2_max_preboot_wired_gb() -> f64 {
     std::env::var("MAGI2_MAX_PREBOOT_WIRED_GB")
         .ok()
         .and_then(|s| s.trim().parse::<f64>().ok())
-        .unwrap_or(145.0)
+        .unwrap_or(125.0)
 }
 
 /// Hard wired-RAM abort ceiling (GiB per Mac) above which MAGI-2 refuses to boot (`503`) rather
